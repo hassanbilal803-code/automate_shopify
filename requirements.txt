@@ -10,6 +10,7 @@ anthropic==0.42.0
 httpx==0.28.1
 sentry-sdk[fastapi]==2.19.2
 structlog==24.4.0
+pytrends==4.9.2
 
 pytest==9.0.3
 pytest-asyncio==1.4.0

@@ -182,3 +182,38 @@ def test_no_subcommand_defaults_to_snapshot(monkeypatch, capsys):
     script_module.main()
 
     assert "Business Operations Dashboard" in capsys.readouterr().out
+
+
+def test_discovery_with_no_accepted_candidates_prints_none_message(monkeypatch, capsys):
+    _fake_session_engine(monkeypatch)
+
+    async def fake_count_discovered(session, *, since):
+        return {}
+
+    monkeypatch.setattr(script_module.dashboard_repo, "count_recent_discovered_products_by_origin", fake_count_discovered)
+    monkeypatch.setattr(script_module.sys, "argv", ["business_dashboard.py", "discovery"])
+
+    script_module.main()
+
+    out = capsys.readouterr().out
+    assert "none accepted in this window" in out
+
+
+def test_discovery_with_accepted_candidates_prints_by_origin_and_total(monkeypatch, capsys):
+    _fake_session_engine(monkeypatch)
+
+    async def fake_count_discovered(session, *, since):
+        return {"discovery:cjdropshipping": 5, "discovery:aliexpress": 2}
+
+    monkeypatch.setattr(script_module.dashboard_repo, "count_recent_discovered_products_by_origin", fake_count_discovered)
+    monkeypatch.setattr(script_module.sys, "argv", ["business_dashboard.py", "discovery"])
+
+    script_module.main()
+
+    out = capsys.readouterr().out
+    assert "discovery:cjdropshipping" in out
+    assert "5" in out
+    assert "discovery:aliexpress" in out
+    assert "TOTAL" in out
+    assert "7" in out
+    assert "only *accepted* candidates are counted" in out

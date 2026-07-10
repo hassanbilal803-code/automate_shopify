@@ -135,12 +135,14 @@ def _wire_fakes(monkeypatch):
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
 
     import app.tasks.courier_tasks as courier_tasks_module
+    import app.tasks.supplier_order_tasks as supplier_order_tasks_module
     import app.tasks.whatsapp_tasks as whatsapp_tasks_module
     import app.webhooks.whatsapp as whatsapp_module
 
     monkeypatch.setattr(whatsapp_module, "get_sessionmaker", lambda: (lambda: _FakeAsyncSession()))
     monkeypatch.setattr(whatsapp_tasks_module.send_order_state_ack, "delay", lambda *a, **kw: None)
     monkeypatch.setattr(courier_tasks_module.generate_waybill_for_order, "delay", lambda *a, **kw: None)
+    monkeypatch.setattr(supplier_order_tasks_module.place_supplier_orders_for_order, "delay", lambda *a, **kw: None)
 
     calls = {"mark_confirmed": False, "mark_cancelled": False, "logged": [], "last_message_at_updated": False}
 
@@ -282,6 +284,46 @@ def test_confirm_enqueues_courier_waybill_generation(client, monkeypatch, _wire_
 
     assert response.status_code == 200
     assert waybill_calls == [order.id]
+
+
+def test_confirm_enqueues_supplier_order_placement(client, monkeypatch, _wire_fakes):
+    import app.tasks.supplier_order_tasks as supplier_order_tasks_module
+
+    supplier_calls = []
+    monkeypatch.setattr(
+        supplier_order_tasks_module.place_supplier_orders_for_order,
+        "delay",
+        lambda order_id: supplier_calls.append(order_id),
+    )
+
+    order = _FakeOrder()
+    _wire_matched_order(monkeypatch, order)
+
+    body = _button_reply_payload("923001234567", "confirm_order")
+    response = client.post("/webhook/whatsapp", content=body, headers={"X-Hub-Signature-256": _sign(body)})
+
+    assert response.status_code == 200
+    assert supplier_calls == [order.id]
+
+
+def test_cancel_does_not_enqueue_supplier_order_placement(client, monkeypatch, _wire_fakes):
+    import app.tasks.supplier_order_tasks as supplier_order_tasks_module
+
+    supplier_calls = []
+    monkeypatch.setattr(
+        supplier_order_tasks_module.place_supplier_orders_for_order,
+        "delay",
+        lambda order_id: supplier_calls.append(order_id),
+    )
+
+    order = _FakeOrder()
+    _wire_matched_order(monkeypatch, order)
+
+    body = _button_reply_payload("923001234567", "cancel_order")
+    response = client.post("/webhook/whatsapp", content=body, headers={"X-Hub-Signature-256": _sign(body)})
+
+    assert response.status_code == 200
+    assert supplier_calls == []
 
 
 def test_cancel_does_not_enqueue_courier_waybill_generation(client, monkeypatch, _wire_fakes):

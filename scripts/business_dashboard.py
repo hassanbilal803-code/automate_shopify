@@ -16,6 +16,7 @@ this directly wherever you have DB access:
 
     python scripts/business_dashboard.py
     python scripts/business_dashboard.py alerts
+    python scripts/business_dashboard.py discovery
 
 Once a real admin-auth story exists, the aggregation logic this script
 calls (app/services/dashboard.py, app/repositories/dashboard_repo.py)
@@ -43,6 +44,7 @@ from app.repositories import dashboard_repo, guardrail_alert_repo
 from app.services.dashboard import DashboardSnapshot, Metric, build_dashboard_snapshot
 
 ALERT_WINDOW = timedelta(days=7)
+DISCOVERY_WINDOW = timedelta(days=1)
 
 
 async def _fetch_snapshot() -> DashboardSnapshot:
@@ -138,6 +140,48 @@ def _print_recent_alerts(alerts: list) -> None:
     print("=" * 60)
 
 
+async def _fetch_discovery_counts() -> dict[str, int]:
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            return await dashboard_repo.count_recent_discovered_products_by_origin(
+                session, since=datetime.now(timezone.utc) - DISCOVERY_WINDOW
+            )
+    finally:
+        await engine.dispose()
+
+
+def _print_discovery_counts(counts: dict[str, int]) -> None:
+    """
+    Module 1 (autonomous product discovery). Deliberately reports
+    *accepted* candidates only, by provider -- a rejected or below-
+    threshold candidate never becomes a Product row in this phase (see
+    app.tasks.product_discovery_tasks), so there's no durable "seen" or
+    "rejected" count to report yet without fabricating one. Provider-level
+    rejection/failure detail is visible via the `alerts` subcommand
+    (`product_discovery_provider_failed`) and the worker's structured logs.
+    """
+    print("=" * 60)
+    print(f"Product Discovery (accepted, last {DISCOVERY_WINDOW.days}d)")
+    print("=" * 60)
+
+    if not counts:
+        print("\n(none accepted in this window)")
+    else:
+        print()
+        for origin, count in sorted(counts.items()):
+            print(f"  {origin:<30} {count}")
+        print(f"  {'TOTAL':<30} {sum(counts.values())}")
+
+    print(
+        "\nNote: only *accepted* candidates are counted -- rejected/"
+        "below-threshold candidates aren't persisted anywhere durable "
+        "yet. See `alerts` for provider failures."
+    )
+    print("=" * 60)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="command")
@@ -147,11 +191,16 @@ def main() -> None:
     alerts_parser = subparsers.add_parser("alerts", help="print the most recent guardrail alerts in full detail")
     alerts_parser.add_argument("--limit", type=int, default=20)
 
+    subparsers.add_parser("discovery", help="print accepted product-discovery counts by provider")
+
     args = parser.parse_args()
 
     if args.command == "alerts":
         alerts = asyncio.run(_fetch_recent_alerts(args.limit))
         _print_recent_alerts(alerts)
+    elif args.command == "discovery":
+        counts = asyncio.run(_fetch_discovery_counts())
+        _print_discovery_counts(counts)
     else:
         snapshot = asyncio.run(_fetch_snapshot())
         _print_snapshot(snapshot)

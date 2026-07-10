@@ -62,6 +62,8 @@ celery_app = Celery(
         "app.tasks.inventory_sync_tasks",
         "app.tasks.courier_tasks",
         "app.tasks.order_retention_tasks",
+        "app.tasks.product_discovery_tasks",
+        "app.tasks.supplier_order_tasks",
     ],
 )
 
@@ -110,6 +112,14 @@ celery_app.conf.update(
         "requeue-stale-pending-enrichment-products": {
             "task": "app.tasks.product_pipeline.requeue_stale_pending_enrichment_products",
             "schedule": settings.enrichment_requeue_sweep_interval_minutes * 60,
+        },
+        # Module 1 (autonomous product discovery): fans out to every
+        # configured trend provider, scores/rejects candidates, and
+        # feeds accepted ones into the existing enrichment/publish
+        # pipeline -- see app/tasks/product_discovery_tasks.py.
+        "discover-trending-products": {
+            "task": "app.tasks.product_discovery_tasks.discover_trending_products",
+            "schedule": settings.product_discovery_poll_interval_hours * 60 * 60,
         },
     },
 )

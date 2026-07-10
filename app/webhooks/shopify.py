@@ -211,6 +211,10 @@ async def order_created(
                 risk_tag=risk_tag,
                 duplicate_of_order_id=duplicate_of_order_id,
                 whatsapp_opt_in=parsed.whatsapp_opt_in,
+                customer_name=parsed.customer_name,
+                shipping_city=parsed.shipping_city,
+                shipping_country_code=parsed.shipping_country_code,
+                shipping_postal_code=parsed.shipping_postal_code,
             )
 
             # Day 15: split-shipment router. Computed regardless of risk_tag --

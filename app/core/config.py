@@ -228,6 +228,32 @@ class Settings(BaseSettings):
     # live storefront. See app.services.guardrails.is_supplier_cost_change_plausible.
     supplier_cost_change_max_multiple: float = Field(default=5.0, alias="SUPPLIER_COST_CHANGE_MAX_MULTIPLE")
 
+    # --- Module 1: autonomous product discovery ---
+    # CJdropshipping/AliExpress/AutoDS-adjacent placeholders -- same "no
+    # verified account yet" situation as every other supplier client in
+    # this codebase (see app/integrations/trend_providers.py).
+    cjdropshipping_api_base_url: Optional[str] = Field(default=None, alias="CJDROPSHIPPING_API_BASE_URL")
+    cjdropshipping_api_key: Optional[str] = Field(default=None, alias="CJDROPSHIPPING_API_KEY")
+    aliexpress_api_base_url: Optional[str] = Field(default=None, alias="ALIEXPRESS_API_BASE_URL")
+    aliexpress_api_key: Optional[str] = Field(default=None, alias="ALIEXPRESS_API_KEY")
+    # A discovered candidate below this score is never turned into a
+    # Product row -- see app.services.product_discovery.score_candidate.
+    product_discovery_min_score: float = Field(default=60.0, alias="PRODUCT_DISCOVERY_MIN_SCORE")
+    product_discovery_poll_interval_hours: int = Field(default=12, alias="PRODUCT_DISCOVERY_POLL_INTERVAL_HOURS")
+    # First-pass automated rejection thresholds -- see
+    # app.services.product_discovery.is_rejected.
+    product_discovery_min_supplier_rating: float = Field(
+        default=3.0, alias="PRODUCT_DISCOVERY_MIN_SUPPLIER_RATING"
+    )
+    product_discovery_max_shipping_days: int = Field(default=45, alias="PRODUCT_DISCOVERY_MAX_SHIPPING_DAYS")
+    # Google Trends needs no API credentials to construct (unlike every
+    # other provider), so it would otherwise run automatically the
+    # moment this task is scheduled -- an explicit opt-in, defaulting
+    # off, so a real outbound call to Google never fires just because
+    # the code exists, matching this app's "every external call is
+    # deliberately configured" convention.
+    product_discovery_enable_google_trends: bool = Field(default=False, alias="PRODUCT_DISCOVERY_ENABLE_GOOGLE_TRENDS")
+
     # --- Celery / Day 25 failover drill ---
     # Redis-as-broker has no way to detect a consumer (worker) dying
     # mid-task the way a real AMQP broker does -- it only redelivers an

@@ -38,6 +38,7 @@ def _product(**overrides) -> Product:
         raw_description="desc",
         enrichment_attempts=0,
         reviewed_at=None,
+        needs_shopify_product_creation=False,
     )
     defaults.update(overrides)
     return Product(**defaults)
@@ -191,6 +192,49 @@ async def test_happy_path_publishes(monkeypatch, _wire_common_fakes):
     assert calls["mark_published"] == "gid://shopify/Product/123"
     assert calls["mark_deleted"] is None
     assert calls["mark_pending_review"] is False
+
+
+@pytest.mark.asyncio
+async def test_discovery_sourced_product_calls_create_product_not_publish_product(monkeypatch, _wire_common_fakes):
+    """
+    Module 1 (autonomous product discovery): a product with
+    needs_shopify_product_creation=True doesn't exist on Shopify yet --
+    the pipeline must call create_product (productCreate), never
+    publish_product (productUpdate-only, which would silently fail
+    against a product_id that was never a real Shopify product).
+    """
+    calls = _wire_common_fakes
+    product = _product(needs_shopify_product_creation=True, source_product_id="cjdropshipping:CJ123")
+    _patch_session(monkeypatch, product)
+
+    async def fake_enrich(product, *, redis_client, settings):
+        return _listing()
+
+    monkeypatch.setattr(pipeline_module, "enrich_product", fake_enrich)
+
+    create_calls = []
+    publish_calls = []
+
+    class _FakePublisher:
+        def __init__(self, settings, *, redis_client=None):
+            pass
+
+        async def create_product(self, **kwargs):
+            create_calls.append(kwargs)
+            return "gid://shopify/Product/999"
+
+        async def publish_product(self, **kwargs):
+            publish_calls.append(kwargs)
+            return "gid://shopify/Product/123"
+
+    monkeypatch.setattr(pipeline_module, "ShopifyPublisher", _FakePublisher)
+
+    await pipeline_module._process_product_created_async(product.id)
+
+    assert len(create_calls) == 1
+    assert publish_calls == []
+    assert create_calls[0]["image_urls"] == product.raw_image_urls
+    assert calls["mark_published"] == "gid://shopify/Product/999"
 
 
 @pytest.mark.asyncio

@@ -227,6 +227,14 @@ async def resolve_human_reviewed_order_async(order_id: int, *, action: str) -> s
 
         generate_waybill_for_order.delay(order_id)
 
+        # Module 6 extension: this is the Day 14 HITL confirm path,
+        # parallel to app.webhooks.whatsapp._enqueue_reply_tasks's
+        # automated one -- both must enqueue supplier order placement on
+        # confirmation, not just the automated path.
+        from app.tasks.supplier_order_tasks import place_supplier_orders_for_order
+
+        place_supplier_orders_for_order.delay(order_id)
+
     return f"order_id={order_id} resolved as {reply_action.value} by human review"
 
 

@@ -134,13 +134,29 @@ async def _quality_price_review_and_publish(
 
     try:
         publisher = ShopifyPublisher(settings, redis_client=redis_client)
-        shopify_product_id = await publisher.publish_product(
-            shopify_product_id=product.source_product_id,
-            title=product.title,
-            bullet_points=product.bullet_points,
-            seo_search_terms=product.seo_search_terms,
-            listed_price=listed_price,
-        )
+        if product.needs_shopify_product_creation:
+            # Module 1 (autonomous product discovery): this product was
+            # never imported into Shopify by AutoDS -- it doesn't exist
+            # there at all yet, unlike every webhook-sourced product,
+            # where product.source_product_id already *is* a real
+            # Shopify product ID. create_product makes a brand-new one;
+            # publish_product (the `else` below) only ever updates an
+            # existing one.
+            shopify_product_id = await publisher.create_product(
+                title=product.title,
+                bullet_points=product.bullet_points,
+                seo_search_terms=product.seo_search_terms,
+                listed_price=listed_price,
+                image_urls=product.raw_image_urls,
+            )
+        else:
+            shopify_product_id = await publisher.publish_product(
+                shopify_product_id=product.source_product_id,
+                title=product.title,
+                bullet_points=product.bullet_points,
+                seo_search_terms=product.seo_search_terms,
+                listed_price=listed_price,
+            )
     except ShopifyAdminError as exc:
         await product_repo.mark_enrichment_failed(session, product, error=f"publish failed: {exc}")
         logger.error("product_id=%s publish failed: %s", product_id, exc)

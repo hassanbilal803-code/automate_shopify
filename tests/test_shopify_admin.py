@@ -457,3 +457,301 @@ async def test_throttle_uses_configured_capacity_and_refill(monkeypatch):
     assert captured["capacity"] == 7
     assert captured["refill_per_second"] == 1.5
     assert captured["key"] == "shopify_admin:api_throttle"
+
+
+@pytest.mark.asyncio
+async def test_create_product_happy_path_uses_variant_from_create_response(monkeypatch):
+    """
+    Distinct from publish_product: create_product must get the new
+    variant's GID directly from productCreate's own response (Shopify
+    auto-creates one default variant), never a separate
+    productDefaultVariant query round-trip -- there's nothing to query
+    yet since the product didn't exist before this call.
+    """
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        calls.append(body)
+        if len(calls) == 1:
+            assert b"productCreate" in body
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productCreate": {
+                            "product": {
+                                "id": "gid://shopify/Product/555",
+                                "status": "ACTIVE",
+                                "variants": {"nodes": [{"id": "gid://shopify/ProductVariant/777"}]},
+                            },
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        assert b"productVariantsBulkUpdate" in body
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productVariantsBulkUpdate": {
+                        "productVariants": [{"id": "gid://shopify/ProductVariant/777", "price": "19.99"}],
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    product_gid = await _publisher().create_product(
+        title="Wireless Charging Pad",
+        bullet_points=["Fast charging", "Compact"],
+        seo_search_terms=["wireless charger"],
+        listed_price=Decimal("19.99"),
+        image_urls=["https://cdn.example.com/a.jpg"],
+    )
+
+    assert product_gid == "gid://shopify/Product/555"
+    assert len(calls) == 2
+    import json
+
+    create_variables = json.loads(calls[0])["variables"]
+    assert create_variables["input"]["title"] == "Wireless Charging Pad"
+    assert create_variables["input"]["images"] == [{"src": "https://cdn.example.com/a.jpg"}]
+
+
+@pytest.mark.asyncio
+async def test_create_product_without_image_urls_omits_images_field(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.read())["variables"])
+        if len(calls) == 1:
+            assert "images" not in calls[0]["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productCreate": {
+                            "product": {
+                                "id": "gid://shopify/Product/1",
+                                "variants": {"nodes": [{"id": "gid://shopify/ProductVariant/1"}]},
+                            },
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"data": {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().create_product(
+        title="Plain Widget", bullet_points=["a"], seo_search_terms=["x"], listed_price=Decimal("9.99")
+    )
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_create_product_user_errors_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productCreate": {
+                        "product": None,
+                        "userErrors": [{"field": ["title"], "message": "can't be blank"}],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    with pytest.raises(ShopifyAdminError, match="productCreate userErrors"):
+        await _publisher().create_product(
+            title="", bullet_points=["a"], seo_search_terms=["x"], listed_price=Decimal("9.99")
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_product_with_no_default_variant_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productCreate": {
+                        "product": {"id": "gid://shopify/Product/999", "variants": {"nodes": []}},
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    with pytest.raises(ShopifyAdminError, match="no default variant"):
+        await _publisher().create_product(
+            title="Widget", bullet_points=["a"], seo_search_terms=["x"], listed_price=Decimal("9.99")
+        )
+
+
+@pytest.mark.asyncio
+async def test_add_fulfillment_tracking_happy_path(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        calls.append(body)
+        if len(calls) == 1:
+            assert "orderFulfillmentOrders" in body["query"]
+            assert body["variables"] == {"id": "gid://shopify/Order/900123"}
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "order": {
+                            "fulfillmentOrders": {
+                                "nodes": [
+                                    {"id": "gid://shopify/FulfillmentOrder/1", "status": "CLOSED"},
+                                    {"id": "gid://shopify/FulfillmentOrder/2", "status": "OPEN"},
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        assert "fulfillmentCreateV2" in body["query"]
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "fulfillmentCreateV2": {
+                        "fulfillment": {"id": "gid://shopify/Fulfillment/1", "status": "SUCCESS"},
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().add_fulfillment_tracking(
+        shopify_order_id="900123", tracking_number="TRACK123", tracking_carrier="CJPacket"
+    )
+
+    assert len(calls) == 2
+    fulfillment_input = calls[1]["variables"]["fulfillment"]
+    # Only the OPEN fulfillment order is used -- the CLOSED one is skipped.
+    assert fulfillment_input["lineItemsByFulfillmentOrder"] == [
+        {"fulfillmentOrderId": "gid://shopify/FulfillmentOrder/2"}
+    ]
+    assert fulfillment_input["trackingInfo"] == {"number": "TRACK123", "company": "CJPacket"}
+    assert fulfillment_input["notifyCustomer"] is False
+
+
+@pytest.mark.asyncio
+async def test_add_fulfillment_tracking_no_carrier_omits_company(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "order": {
+                            "fulfillmentOrders": {
+                                "nodes": [{"id": "gid://shopify/FulfillmentOrder/9", "status": "OPEN"}]
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "fulfillmentCreateV2": {
+                        "fulfillment": {"id": "gid://shopify/Fulfillment/1", "status": "SUCCESS"},
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().add_fulfillment_tracking(
+        shopify_order_id="900123", tracking_number="TRACK123", tracking_carrier=None
+    )
+
+    assert calls[1]["variables"]["fulfillment"]["trackingInfo"] == {"number": "TRACK123"}
+
+
+@pytest.mark.asyncio
+async def test_add_fulfillment_tracking_no_open_fulfillment_orders_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "order": {
+                        "fulfillmentOrders": {
+                            "nodes": [{"id": "gid://shopify/FulfillmentOrder/1", "status": "CLOSED"}]
+                        }
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    with pytest.raises(ShopifyAdminError, match="no open fulfillment orders"):
+        await _publisher().add_fulfillment_tracking(
+            shopify_order_id="900123", tracking_number="TRACK123", tracking_carrier=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_add_fulfillment_tracking_user_errors_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        if b"orderFulfillmentOrders" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "order": {
+                            "fulfillmentOrders": {
+                                "nodes": [{"id": "gid://shopify/FulfillmentOrder/1", "status": "OPEN"}]
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "fulfillmentCreateV2": {
+                        "fulfillment": None,
+                        "userErrors": [{"field": ["trackingInfo"], "message": "invalid"}],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    with pytest.raises(ShopifyAdminError, match="fulfillmentCreateV2 userErrors"):
+        await _publisher().add_fulfillment_tracking(
+            shopify_order_id="900123", tracking_number="TRACK123", tracking_carrier=None
+        )

@@ -1,6 +1,7 @@
 """Day 15: order line item persistence -- resolves each item's cost from our own Product table by source_product_id."""
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -57,4 +58,63 @@ async def create_line_items(
 
 async def get_line_items_for_order(session: AsyncSession, order_id: int) -> list[OrderLineItem]:
     result = await session.execute(select(OrderLineItem).where(OrderLineItem.order_id == order_id))
+    return list(result.scalars().all())
+
+
+async def apply_supplier_order(
+    session: AsyncSession,
+    line_item: OrderLineItem,
+    *,
+    supplier_order_id: str,
+    placed_at: datetime,
+) -> None:
+    """Module 6 extension: persists a successfully-placed supplier order for this line item."""
+    line_item.supplier_order_id = supplier_order_id
+    line_item.supplier_order_placed_at = placed_at
+    line_item.supplier_order_error = None
+    await session.flush()
+
+
+async def mark_supplier_order_failed(session: AsyncSession, line_item: OrderLineItem, *, error: str) -> None:
+    """
+    Module 6 extension: records why placement failed so a human can
+    investigate (see scripts/business_dashboard.py's follow-up
+    `supplier-orders` subcommand) without digging through logs -- same
+    "flag, don't fake" convention as Product.enrichment_error. Does not
+    touch `supplier_order_id`/`supplier_order_placed_at`: a failed attempt
+    never fabricates a placed order.
+    """
+    line_item.supplier_order_error = error
+    await session.flush()
+
+
+async def apply_tracking(
+    session: AsyncSession,
+    line_item: OrderLineItem,
+    *,
+    tracking_number: str,
+    tracking_carrier: str | None,
+) -> None:
+    """Module 6 extension: persists tracking once app.tasks.supplier_order_tasks.sync_supplier_tracking_numbers finds the supplier order has shipped."""
+    line_item.tracking_number = tracking_number
+    line_item.tracking_carrier = tracking_carrier
+    await session.flush()
+
+
+async def list_line_items_awaiting_tracking(session: AsyncSession) -> list[OrderLineItem]:
+    """
+    Module 6 extension: every line item with a placed-but-not-yet-shipped
+    supplier order -- the working set for
+    sync_supplier_tracking_numbers's polling sweep. Scoped to
+    `supplier_order_id IS NOT NULL AND tracking_number IS NULL`: a line
+    item that was never placed (no supplier account configured, or a
+    non-CJdropshipping product) or that already has tracking is correctly
+    excluded rather than re-polled forever.
+    """
+    result = await session.execute(
+        select(OrderLineItem).where(
+            OrderLineItem.supplier_order_id.is_not(None),
+            OrderLineItem.tracking_number.is_(None),
+        )
+    )
     return list(result.scalars().all())

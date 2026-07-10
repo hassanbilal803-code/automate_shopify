@@ -167,6 +167,14 @@ def _enqueue_reply_tasks(order_id: int, action: str) -> None:
 
         generate_waybill_for_order.delay(order_id)
 
+        # Module 6 extension: a confirmed order also needs a real supplier
+        # order placed for any discovery:cjdropshipping-sourced line item
+        # (see app.tasks.supplier_order_tasks -- it no-ops for every other
+        # line item origin, so this is safe to enqueue unconditionally).
+        from app.tasks.supplier_order_tasks import place_supplier_orders_for_order
+
+        place_supplier_orders_for_order.delay(order_id)
+
 
 @router.post("/whatsapp", status_code=status.HTTP_200_OK)
 async def receive_message(request: Request):

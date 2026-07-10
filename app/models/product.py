@@ -57,6 +57,23 @@ class Product(TimestampMixin, Base):
         default=ProductStatus.PENDING_ENRICHMENT,
     )
 
+    # Module 1 (autonomous product discovery): where this row came from --
+    # "shopify_webhook" (Day 7's existing path -- AutoDS already created a
+    # real Shopify Draft product before our webhook fires) vs.
+    # "discovery:<provider>" (found by app.tasks.product_discovery_tasks,
+    # nothing on Shopify yet). Default matches every existing/webhook-
+    # sourced row exactly, so this is purely additive.
+    origin: Mapped[str] = mapped_column(String(64), default="shopify_webhook")
+    # True only for discovery-sourced rows: ShopifyPublisher.publish_product
+    # only ever does a productUpdate (it assumes AutoDS already created the
+    # Shopify product) -- this flag tells
+    # product_pipeline._quality_price_review_and_publish to call the new
+    # create_product (productCreate) instead. See app/integrations/
+    # shopify_admin.py's create_product docstring for why this couldn't
+    # just be "shopify_product_id is None" (that's already None pre-publish
+    # in the *existing* flow too).
+    needs_shopify_product_creation: Mapped[bool] = mapped_column(default=False)
+
     # Nullable: these are only populated after Day 8 AI enrichment runs.
     # A row exists from the moment the webhook lands (source_product_id +
     # raw_cost + raw_image_urls), before any of these are known.

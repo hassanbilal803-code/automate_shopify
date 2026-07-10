@@ -155,6 +155,13 @@ class ParsedOrderPayload:
     market: MarketLocale
     whatsapp_opt_in: bool
     line_items: list[ParsedLineItem]
+    # Module 6 extension: None whenever Shopify's own payload omits the
+    # field (never fabricated) -- see app.models.order's docstring on the
+    # matching columns.
+    customer_name: str | None = None
+    shipping_city: str | None = None
+    shipping_country_code: str | None = None
+    shipping_postal_code: str | None = None
 
 
 _TRUTHY_OPT_IN_VALUES = frozenset({"true", "yes", "1"})
@@ -200,6 +207,13 @@ def parse_order_created_payload(payload: dict) -> ParsedOrderPayload:
     except InvalidOperation as exc:
         raise WebhookPayloadError(f"order {order_id} has a non-numeric total_price") from exc
 
+    customer_name = shipping_address.get("name") or None
+    if not customer_name:
+        first_name = customer.get("first_name") or ""
+        last_name = customer.get("last_name") or ""
+        combined = f"{first_name} {last_name}".strip()
+        customer_name = combined or None
+
     return ParsedOrderPayload(
         shopify_order_id=str(order_id),
         customer_phone=phone,
@@ -209,4 +223,8 @@ def parse_order_created_payload(payload: dict) -> ParsedOrderPayload:
         market=infer_market_from_currency(currency),
         whatsapp_opt_in=_extract_whatsapp_opt_in(payload.get("note_attributes")),
         line_items=_parse_line_items(payload.get("line_items")),
+        customer_name=customer_name,
+        shipping_city=shipping_address.get("city") or None,
+        shipping_country_code=shipping_address.get("country_code") or None,
+        shipping_postal_code=shipping_address.get("zip") or None,
     )

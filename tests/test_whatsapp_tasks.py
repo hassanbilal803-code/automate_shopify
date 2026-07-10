@@ -269,10 +269,17 @@ def test_resolve_human_reviewed_order_confirm_sends_ack_and_books_waybill(monkey
     )
 
     import app.tasks.courier_tasks as courier_tasks_module
+    import app.tasks.supplier_order_tasks as supplier_order_tasks_module
 
     waybill_calls = []
     monkeypatch.setattr(
         courier_tasks_module.generate_waybill_for_order, "delay", lambda order_id: waybill_calls.append(order_id)
+    )
+    supplier_calls = []
+    monkeypatch.setattr(
+        supplier_order_tasks_module.place_supplier_orders_for_order,
+        "delay",
+        lambda order_id: supplier_calls.append(order_id),
     )
 
     import asyncio
@@ -282,6 +289,7 @@ def test_resolve_human_reviewed_order_confirm_sends_ack_and_books_waybill(monkey
     assert marked["status"] == "confirmed"
     assert ack_calls == [(1, "confirm_order")]
     assert waybill_calls == [1]
+    assert supplier_calls == [1]
     assert "resolved as confirm_order" in result
 
 

@@ -43,6 +43,19 @@ class Order(TimestampMixin, Base):
     customer_phone: Mapped[str] = mapped_column(String(32), index=True)
     address_line: Mapped[str] = mapped_column(String(500))
 
+    # Module 6 extension (supplier order automation): structured shipping
+    # detail a supplier order-placement API needs beyond the combined
+    # `address_line` string above -- nullable because every order that
+    # predates this column genuinely lacks it, and even a new one can lack
+    # e.g. a postal code if Shopify's payload omits it (see
+    # app.webhooks.shopify_mapping.parse_order_created_payload). Same PII
+    # classification as address_line/customer_phone -- scrubbed by
+    # order_repo.scrub_expired_order_pii/erase_order_pii_now.
+    customer_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    shipping_city: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    shipping_country_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    shipping_postal_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
     subtotal: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     courier_fee: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     rto_penalty: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)  # Day 24

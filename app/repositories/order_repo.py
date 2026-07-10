@@ -41,6 +41,10 @@ async def create_order(
     risk_tag: RiskTag,
     duplicate_of_order_id: int | None = None,
     whatsapp_opt_in: bool = False,
+    customer_name: str | None = None,
+    shipping_city: str | None = None,
+    shipping_country_code: str | None = None,
+    shipping_postal_code: str | None = None,
 ) -> Order:
     """
     Idempotent on `shopify_order_id` for the same reason as
@@ -64,6 +68,10 @@ async def create_order(
             currency=currency,
             duplicate_of_order_id=duplicate_of_order_id,
             whatsapp_opt_in=whatsapp_opt_in,
+            customer_name=customer_name,
+            shipping_city=shipping_city,
+            shipping_country_code=shipping_country_code,
+            shipping_postal_code=shipping_postal_code,
         )
         .on_conflict_do_nothing(index_elements=[Order.shopify_order_id])
         .returning(Order)
@@ -180,7 +188,14 @@ async def scrub_expired_order_pii(session: AsyncSession, *, retention_days: int)
             Order.updated_at < cutoff,
             Order.customer_phone != _REDACTED_PLACEHOLDER,
         )
-        .values(customer_phone=_REDACTED_PLACEHOLDER, address_line=_REDACTED_PLACEHOLDER)
+        .values(
+            customer_phone=_REDACTED_PLACEHOLDER,
+            address_line=_REDACTED_PLACEHOLDER,
+            customer_name=None,
+            shipping_city=None,
+            shipping_country_code=None,
+            shipping_postal_code=None,
+        )
     )
     # synchronize_session=False: this bulk UPDATE's WHERE clause can't be
     # safely re-evaluated in Python against whatever Order objects happen
@@ -225,6 +240,10 @@ async def erase_order_pii_now(session: AsyncSession, order: Order) -> None:
     """
     order.customer_phone = _REDACTED_PLACEHOLDER
     order.address_line = _REDACTED_PLACEHOLDER
+    order.customer_name = None
+    order.shipping_city = None
+    order.shipping_country_code = None
+    order.shipping_postal_code = None
     await session.flush()
 
 

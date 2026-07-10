@@ -79,6 +79,68 @@ mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsB
 }
 """
 
+# Module 1 (autonomous product discovery): unlike productUpdate above,
+# this creates a brand-new product that has never existed on Shopify --
+# every other publish path in this app assumes AutoDS already created a
+# Draft product before our webhook fires. Requesting `variants` back
+# here matters: Shopify auto-creates one default variant on a fresh
+# productCreate with no variants specified, and its GID comes directly
+# from this response instead of a separate query round-trip.
+PRODUCT_CREATE_MUTATION = """
+mutation productCreate($input: ProductInput!) {
+  productCreate(input: $input) {
+    product {
+      id
+      status
+      variants(first: 1) {
+        nodes {
+          id
+        }
+      }
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+
+# Module 6 extension (supplier order automation): fulfillmentCreateV2
+# needs an open FulfillmentOrder id, not the order id directly -- this
+# query fetches it. Real generic shape, same "no live Shopify dev store
+# to confirm the exact response schema against yet" placeholder
+# reasoning as create_product's neighbors in trend_providers.py
+# (STATUS.md BLOCKED-ON-HUMAN #5).
+ORDER_FULFILLMENT_ORDERS_QUERY = """
+query orderFulfillmentOrders($id: ID!) {
+  order(id: $id) {
+    fulfillmentOrders(first: 5) {
+      nodes {
+        id
+        status
+      }
+    }
+  }
+}
+"""
+
+FULFILLMENT_CREATE_MUTATION = """
+mutation fulfillmentCreateV2($fulfillment: FulfillmentV2Input!) {
+  fulfillmentCreateV2(fulfillment: $fulfillment) {
+    fulfillment {
+      id
+      status
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
 
 class ShopifyAdminError(Exception):
     """Non-retryable failure talking to the Shopify Admin API (bad input, auth failure, userErrors)."""
@@ -165,6 +227,59 @@ class ShopifyPublisher:
             raise ShopifyAdminError(f"product {product_gid} has no variants to price")
         return variant_nodes[0]["id"]
 
+    async def create_product(
+        self,
+        *,
+        title: str,
+        bullet_points: list[str],
+        seo_search_terms: list[str],
+        listed_price: Decimal,
+        image_urls: list[str] | None = None,
+    ) -> str:
+        """
+        Module 1 (autonomous product discovery): creates a brand-new
+        Shopify product via productCreate -- distinct from
+        publish_product, which only ever updates a product AutoDS
+        already created as a Draft. Only called when
+        Product.needs_shopify_product_creation is set (see
+        app.tasks.product_pipeline._quality_price_review_and_publish).
+        Returns the new product's GID.
+        """
+        body_html = "<ul>" + "".join(f"<li>{point}</li>" for point in bullet_points) + "</ul>"
+        variables: dict = {
+            "input": {
+                "title": title,
+                "bodyHtml": body_html,
+                "tags": seo_search_terms,
+                "status": "ACTIVE",
+            }
+        }
+        if image_urls:
+            variables["input"]["images"] = [{"src": url} for url in image_urls]
+
+        async with httpx.AsyncClient() as client:
+            data = await self._post_graphql(client, PRODUCT_CREATE_MUTATION, variables)
+            result = data["productCreate"]
+            if result["userErrors"]:
+                raise ShopifyAdminError(f"productCreate userErrors: {result['userErrors']}")
+
+            product_gid = result["product"]["id"]
+            variant_nodes = result["product"]["variants"]["nodes"]
+            if not variant_nodes:
+                raise ShopifyAdminError(f"newly created product {product_gid} has no default variant")
+            variant_gid = variant_nodes[0]["id"]
+
+            price_data = await self._post_graphql(
+                client,
+                VARIANTS_BULK_UPDATE_MUTATION,
+                {"productId": product_gid, "variants": [{"id": variant_gid, "price": str(listed_price)}]},
+            )
+            price_result = price_data["productVariantsBulkUpdate"]
+            if price_result["userErrors"]:
+                raise ShopifyAdminError(f"productVariantsBulkUpdate userErrors: {price_result['userErrors']}")
+
+        return product_gid
+
     async def publish_product(
         self,
         *,
@@ -232,6 +347,46 @@ class ShopifyPublisher:
             price_result = price_data["productVariantsBulkUpdate"]
             if price_result["userErrors"]:
                 raise ShopifyAdminError(f"productVariantsBulkUpdate userErrors: {price_result['userErrors']}")
+
+    async def add_fulfillment_tracking(
+        self,
+        *,
+        shopify_order_id: str,
+        tracking_number: str,
+        tracking_carrier: str | None,
+    ) -> None:
+        """
+        Module 6 extension (supplier order automation): pushes a
+        supplier-reported tracking number onto the matching Shopify
+        order, once app.tasks.supplier_order_tasks.sync_supplier_tracking_numbers
+        polls the supplier and finds the order has shipped.
+        `notifyCustomer=False`: this app notifies the customer itself via
+        WhatsApp (see that same task), so Shopify's own shipment-notification
+        email would otherwise double up.
+        """
+        order_gid = f"gid://shopify/Order/{shopify_order_id}"
+        async with httpx.AsyncClient() as client:
+            order_data = await self._post_graphql(client, ORDER_FULFILLMENT_ORDERS_QUERY, {"id": order_gid})
+            fulfillment_order_nodes = order_data["order"]["fulfillmentOrders"]["nodes"]
+            open_orders = [node for node in fulfillment_order_nodes if node["status"] == "OPEN"]
+            if not open_orders:
+                raise ShopifyAdminError(f"order {shopify_order_id} has no open fulfillment orders to fulfill")
+
+            tracking_info: dict = {"number": tracking_number}
+            if tracking_carrier:
+                tracking_info["company"] = tracking_carrier
+
+            variables = {
+                "fulfillment": {
+                    "lineItemsByFulfillmentOrder": [{"fulfillmentOrderId": open_orders[0]["id"]}],
+                    "trackingInfo": tracking_info,
+                    "notifyCustomer": False,
+                }
+            }
+            data = await self._post_graphql(client, FULFILLMENT_CREATE_MUTATION, variables)
+            result = data["fulfillmentCreateV2"]
+            if result["userErrors"]:
+                raise ShopifyAdminError(f"fulfillmentCreateV2 userErrors: {result['userErrors']}")
 
     async def set_availability(self, *, shopify_product_id: str, is_available: bool) -> None:
         """

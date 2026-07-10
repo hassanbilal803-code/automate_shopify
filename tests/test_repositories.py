@@ -95,6 +95,106 @@ class TestProductRepo:
         assert updated.raw_cost == Decimal("7.50")
         assert updated.raw_image_urls == ["https://cdn.example.com/b.jpg"]
 
+    async def test_create_discovered_product_sets_origin_and_creation_flag(self, db_session):
+        """
+        Module 1 (autonomous product discovery): distinct from
+        upsert_ingested_product (the webhook path) -- a discovered
+        product doesn't exist on Shopify yet, so needs_shopify_product_creation
+        must be True and origin must record where it came from.
+        """
+        product = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="cjdropshipping:CJ999",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Discovered Widget",
+            origin="discovery:cjdropshipping",
+        )
+
+        assert product.origin == "discovery:cjdropshipping"
+        assert product.needs_shopify_product_creation is True
+        assert product.status == ProductStatus.PENDING_ENRICHMENT
+
+    async def test_get_by_shopify_product_id_finds_by_real_shopify_id_not_source_product_id(self, db_session):
+        """
+        Module 6 extension: for a discovery-sourced product,
+        source_product_id ("cjdropshipping:CJ999") is our own synthetic
+        key -- a real Shopify order's line item reports the real
+        Shopify product ID instead, which only lands in
+        Product.shopify_product_id once mark_published runs. This lookup
+        must match on that column, not source_product_id.
+        """
+        product = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="cjdropshipping:CJ999",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Discovered Widget",
+            origin="discovery:cjdropshipping",
+        )
+        await product_repo.mark_published(db_session, product, shopify_product_id="gid://shopify/Product/12345")
+
+        found = await product_repo.get_by_shopify_product_id(db_session, "gid://shopify/Product/12345")
+        assert found is not None
+        assert found.id == product.id
+
+        not_found = await product_repo.get_by_shopify_product_id(db_session, "cjdropshipping:CJ999")
+        assert not_found is None
+
+    async def test_create_discovered_product_is_idempotent_on_source_product_id(self, db_session):
+        first = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="cjdropshipping:CJ998",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Discovered Widget",
+            origin="discovery:cjdropshipping",
+        )
+        updated = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="cjdropshipping:CJ998",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("6.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/b.jpg"],
+            raw_title="Discovered Widget",
+            origin="discovery:cjdropshipping",
+        )
+
+        assert updated.id == first.id
+        assert updated.raw_cost == Decimal("6.00")
+
+    async def test_upsert_ingested_product_defaults_match_webhook_origin(self, db_session):
+        """
+        Backward-compatibility check: a webhook-sourced product must
+        keep its pre-Module-1 defaults exactly -- origin="shopify_webhook",
+        needs_shopify_product_creation=False -- so the existing publish
+        path (productUpdate) is completely unaffected by this phase.
+        """
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-origin-default-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Webhook Widget",
+        )
+
+        assert product.origin == "shopify_webhook"
+        assert product.needs_shopify_product_creation is False
+
     async def test_pipeline_state_transitions(self, db_session):
         product = await product_repo.upsert_ingested_product(
             db_session,
@@ -1033,6 +1133,73 @@ class TestOrderLineItemRepo:
         assert order.fulfillment_group_count == 2
         assert order.estimated_net_profit == Decimal("15.50")
 
+    async def test_apply_supplier_order_persists_and_clears_prior_error(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-5")
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [ParsedLineItem(source_product_id="p1", vendor="VendorA", quantity=1, unit_price=Decimal("1.00"))],
+        )
+        line_item = items[0]
+        await order_line_item_repo.mark_supplier_order_failed(db_session, line_item, error="temporary failure")
+        assert line_item.supplier_order_error == "temporary failure"
+
+        placed_at = datetime.now(timezone.utc)
+        await order_line_item_repo.apply_supplier_order(
+            db_session, line_item, supplier_order_id="CJORD-1", placed_at=placed_at
+        )
+
+        assert line_item.supplier_order_id == "CJORD-1"
+        assert line_item.supplier_order_placed_at == placed_at
+        assert line_item.supplier_order_error is None
+
+    async def test_apply_tracking_persists_number_and_carrier(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-6")
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [ParsedLineItem(source_product_id="p1", vendor="VendorA", quantity=1, unit_price=Decimal("1.00"))],
+        )
+        line_item = items[0]
+
+        await order_line_item_repo.apply_tracking(
+            db_session, line_item, tracking_number="TRACK123", tracking_carrier="CJPacket"
+        )
+
+        assert line_item.tracking_number == "TRACK123"
+        assert line_item.tracking_carrier == "CJPacket"
+
+    async def test_list_line_items_awaiting_tracking_excludes_unplaced_and_already_tracked(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-7")
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [
+                ParsedLineItem(source_product_id="p1", vendor="VendorA", quantity=1, unit_price=Decimal("1.00")),
+                ParsedLineItem(source_product_id="p2", vendor="VendorA", quantity=1, unit_price=Decimal("1.00")),
+                ParsedLineItem(source_product_id="p3", vendor="VendorA", quantity=1, unit_price=Decimal("1.00")),
+            ],
+        )
+        never_placed, placed_untracked, placed_tracked = items
+
+        placed_at = datetime.now(timezone.utc)
+        await order_line_item_repo.apply_supplier_order(
+            db_session, placed_untracked, supplier_order_id="CJORD-A", placed_at=placed_at
+        )
+        await order_line_item_repo.apply_supplier_order(
+            db_session, placed_tracked, supplier_order_id="CJORD-B", placed_at=placed_at
+        )
+        await order_line_item_repo.apply_tracking(
+            db_session, placed_tracked, tracking_number="TRACK1", tracking_carrier="CJPacket"
+        )
+
+        awaiting = await order_line_item_repo.list_line_items_awaiting_tracking(db_session)
+        awaiting_ids = {item.id for item in awaiting}
+
+        assert placed_untracked.id in awaiting_ids
+        assert never_placed.id not in awaiting_ids
+        assert placed_tracked.id not in awaiting_ids
+
 
 class TestBlacklistRepo:
     async def test_add_or_increment_creates_then_increments(self, db_session):
@@ -1333,4 +1500,66 @@ class TestDashboardRepo:
         )
 
         after = await dashboard_repo.count_recent_alerts_by_severity(db_session, since=future_since)
+        assert after == {}
+
+    async def test_count_recent_discovered_products_by_origin_reflects_accepted_candidates(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(hours=1)
+        baseline = await dashboard_repo.count_recent_discovered_products_by_origin(db_session, since=since)
+
+        await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="dashboard-repo-test-cj-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Dashboard Test Widget",
+            origin="discovery:cjdropshipping",
+        )
+        await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="dashboard-repo-test-ali-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("3.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/b.jpg"],
+            raw_title="Dashboard Test Widget 2",
+            origin="discovery:aliexpress",
+        )
+        # A webhook-sourced product must never be counted here -- only origin starting "discovery:" is.
+        await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="dashboard-repo-test-webhook-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/c.jpg"],
+            raw_title="Webhook Widget",
+        )
+
+        after = await dashboard_repo.count_recent_discovered_products_by_origin(db_session, since=since)
+
+        assert after.get("discovery:cjdropshipping", 0) - baseline.get("discovery:cjdropshipping", 0) == 1
+        assert after.get("discovery:aliexpress", 0) - baseline.get("discovery:aliexpress", 0) == 1
+        assert "shopify_webhook" not in after
+
+    async def test_count_recent_discovered_products_excludes_products_before_the_window(self, db_session):
+        future_since = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+        await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="dashboard-repo-test-cj-excluded-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Excluded Widget",
+            origin="discovery:cjdropshipping",
+        )
+
+        after = await dashboard_repo.count_recent_discovered_products_by_origin(db_session, since=future_since)
         assert after == {}

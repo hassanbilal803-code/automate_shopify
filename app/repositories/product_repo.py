@@ -80,8 +80,84 @@ async def upsert_ingested_product(
     return result.scalar_one()
 
 
+async def create_discovered_product(
+    session: AsyncSession,
+    *,
+    source_product_id: str,
+    market: MarketLocale,
+    category: ProductCategory,
+    raw_cost: Decimal,
+    currency: str,
+    raw_image_urls: list[str],
+    raw_title: str,
+    origin: str,
+    raw_description: str | None = None,
+) -> Product:
+    """
+    Module 1 (autonomous product discovery): same idempotent
+    ON-CONFLICT-DO-UPDATE shape as upsert_ingested_product (a discovery
+    sweep re-finding the same candidate across runs updates the same row
+    rather than duplicating it) -- distinct in setting
+    needs_shopify_product_creation=True, since a discovered candidate
+    doesn't exist on Shopify at all yet, unlike a webhook-sourced
+    product (where AutoDS already created it there).
+    """
+    stmt = (
+        pg_insert(Product)
+        .values(
+            source_product_id=source_product_id,
+            market=market,
+            category=category,
+            status=ProductStatus.PENDING_ENRICHMENT,
+            raw_cost=raw_cost,
+            currency=currency,
+            raw_image_urls=raw_image_urls,
+            raw_title=raw_title,
+            raw_description=raw_description,
+            origin=origin,
+            needs_shopify_product_creation=True,
+        )
+        .on_conflict_do_update(
+            index_elements=[Product.source_product_id],
+            set_={
+                "raw_cost": raw_cost,
+                "currency": currency,
+                "raw_image_urls": raw_image_urls,
+                "raw_title": raw_title,
+                "raw_description": raw_description,
+            },
+        )
+        .returning(Product)
+    )
+    result = await session.execute(stmt, execution_options={"populate_existing": True})
+    await session.flush()
+    return result.scalar_one()
+
+
 async def get_by_id(session: AsyncSession, product_id: int) -> Product | None:
     return await session.get(Product, product_id)
+
+
+async def get_by_shopify_product_id(session: AsyncSession, shopify_product_id: str) -> Product | None:
+    """
+    Module 6 extension (supplier order automation): resolves an
+    OrderLineItem back to our Product via `shopify_product_id`, not
+    `source_product_id`. For a webhook-sourced product the two happen to
+    be equal (AutoDS's payload already uses the real Shopify product ID
+    as source_product_id -- see upsert_ingested_product's docstring), but
+    for a discovery-sourced product they are NOT: `source_product_id` is
+    our own synthetic key (e.g. "cjdropshipping:CJ123"), while
+    `shopify_product_id` is the real GID Shopify assigned when
+    ShopifyPublisher.create_product ran (see mark_published). Since a
+    real Shopify order's line item always reports the real Shopify
+    product ID, `shopify_product_id` is the only key that correctly
+    resolves both cases. (order_line_item_repo's existing cost lookup
+    matches on source_product_id instead -- that's a pre-existing,
+    unrelated code path for webhook-sourced-only cost resolution, not
+    reused or changed here.)
+    """
+    result = await session.execute(select(Product).where(Product.shopify_product_id == shopify_product_id))
+    return result.scalar_one_or_none()
 
 
 async def mark_enrichment_failed(session: AsyncSession, product: Product, *, error: str) -> None:
