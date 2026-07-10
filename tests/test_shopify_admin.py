@@ -1,0 +1,459 @@
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from app.core.config import Settings
+from app.integrations.shopify_admin import ShopifyAdminError, ShopifyPublisher
+
+
+def _settings(**overrides) -> Settings:
+    defaults = dict(
+        DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
+        REDIS_URL="redis://localhost:6379/0",
+        SHOPIFY_STORE_DOMAIN="test-store.myshopify.com",
+        SHOPIFY_ADMIN_API_TOKEN="shpat_test",
+        SHOPIFY_ADMIN_API_VERSION="2025-01",
+    )
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def _install_transport(monkeypatch, handler):
+    """Patches httpx.AsyncClient so ShopifyPublisher's `async with httpx.AsyncClient()` uses our MockTransport."""
+    import app.integrations.shopify_admin as shopify_admin_module
+
+    original_client = httpx.AsyncClient
+
+    def _client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(shopify_admin_module.httpx, "AsyncClient", _client_factory)
+
+
+@pytest.fixture(autouse=True)
+def _always_allow_throttle(monkeypatch):
+    """
+    Day 2: ShopifyPublisher now consumes a Redis token bucket slot before
+    every outbound call. Always-allow by default so every pre-existing
+    test here keeps exercising HMAC/GraphQL/retry logic without needing
+    a live Redis; dedicated tests below exercise the throttle itself by
+    overriding this.
+    """
+    import app.integrations.shopify_admin as shopify_admin_module
+
+    async def _always_allow(*a, **kw):
+        return True
+
+    monkeypatch.setattr(shopify_admin_module, "try_consume", _always_allow)
+
+
+def _publisher(**overrides) -> ShopifyPublisher:
+    return ShopifyPublisher(_settings(**overrides), redis_client=object())
+
+
+@pytest.mark.asyncio
+async def test_publish_product_happy_path(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productUpdate": {
+                            "product": {"id": "gid://shopify/Product/123", "status": "ACTIVE"},
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        if len(calls) == 2:
+            return httpx.Response(
+                200,
+                json={"data": {"product": {"variants": {"nodes": [{"id": "gid://shopify/ProductVariant/999"}]}}}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productVariantsBulkUpdate": {
+                        "productVariants": [{"id": "gid://shopify/ProductVariant/999", "price": "16.99"}],
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    shopify_product_id = await publisher.publish_product(
+        shopify_product_id="123",
+        title="Fast Wireless Charger",
+        bullet_points=["Fast charging", "Compact"],
+        seo_search_terms=["charger"],
+        listed_price=Decimal("16.99"),
+    )
+
+    assert shopify_product_id == "gid://shopify/Product/123"
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_product_update_user_errors_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productUpdate": {
+                        "product": None,
+                        "userErrors": [{"field": ["title"], "message": "Title can't be blank"}],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="userErrors"):
+        await publisher.publish_product(
+            shopify_product_id="123",
+            title="",
+            bullet_points=["a"],
+            seo_search_terms=["b"],
+            listed_price=Decimal("1.00"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_no_variants_raises(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123"}, "userErrors": []}}},
+            )
+        return httpx.Response(200, json={"data": {"product": {"variants": {"nodes": []}}}})
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="no variants"):
+        await publisher.publish_product(
+            shopify_product_id="123",
+            title="Title",
+            bullet_points=["a"],
+            seo_search_terms=["b"],
+            listed_price=Decimal("1.00"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_5xx_is_retried_then_succeeds(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(503, text="upstream unavailable")
+        if len(calls) == 2:
+            return httpx.Response(
+                200,
+                json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123"}, "userErrors": []}}},
+            )
+        if len(calls) == 3:
+            return httpx.Response(
+                200,
+                json={"data": {"product": {"variants": {"nodes": [{"id": "gid://shopify/ProductVariant/999"}]}}}},
+            )
+        return httpx.Response(
+            200,
+            json={"data": {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    # Speed the test up -- don't wait through real exponential backoff delays.
+    import app.core.retry as retry_module
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(retry_module.asyncio, "sleep", _no_sleep)
+
+    publisher = _publisher()
+    shopify_product_id = await publisher.publish_product(
+        shopify_product_id="123",
+        title="Title",
+        bullet_points=["a"],
+        seo_search_terms=["b"],
+        listed_price=Decimal("1.00"),
+    )
+    assert shopify_product_id == "gid://shopify/Product/123"
+    assert len(calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_persistent_5xx_exhausts_retries_and_raises_shopify_admin_error(monkeypatch):
+    """
+    Day 25 failover drill: retry_with_backoff re-raises the last
+    RetryableError once max_attempts is exhausted -- _post_graphql must
+    convert that into ShopifyAdminError, the one exception type
+    app.tasks.product_pipeline actually catches around the publish step.
+    Before this fix, a persistent Shopify outage crashed the Celery task
+    outright instead of cleanly marking the product enrichment_failed.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="upstream unavailable")
+
+    _install_transport(monkeypatch, handler)
+
+    import app.core.retry as retry_module
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(retry_module.asyncio, "sleep", _no_sleep)
+
+    publisher = _publisher()
+    with pytest.raises(ShopifyAdminError, match="exhausted retries"):
+        await publisher.publish_product(
+            shopify_product_id="123",
+            title="Title",
+            bullet_points=["a"],
+            seo_search_terms=["b"],
+            listed_price=Decimal("1.00"),
+        )
+
+
+def test_missing_config_raises_at_construction():
+    settings = _settings(SHOPIFY_STORE_DOMAIN=None, SHOPIFY_ADMIN_API_TOKEN=None)
+    with pytest.raises(ShopifyAdminError):
+        ShopifyPublisher(settings, redis_client=object())
+
+
+@pytest.mark.asyncio
+async def test_update_price_happy_path(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={"data": {"product": {"variants": {"nodes": [{"id": "gid://shopify/ProductVariant/999"}]}}}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productVariantsBulkUpdate": {
+                        "productVariants": [{"id": "gid://shopify/ProductVariant/999", "price": "29.99"}],
+                        "userErrors": [],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    await publisher.update_price(shopify_product_id="123", listed_price=Decimal("29.99"))
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_update_price_no_variants_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"product": {"variants": {"nodes": []}}}})
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="no variants"):
+        await publisher.update_price(shopify_product_id="123", listed_price=Decimal("29.99"))
+
+
+@pytest.mark.asyncio
+async def test_update_price_user_errors_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls_seen = getattr(handler, "_calls", 0) + 1
+        handler._calls = calls_seen
+        if calls_seen == 1:
+            return httpx.Response(
+                200,
+                json={"data": {"product": {"variants": {"nodes": [{"id": "gid://shopify/ProductVariant/999"}]}}}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "productVariantsBulkUpdate": {
+                        "productVariants": [],
+                        "userErrors": [{"field": ["price"], "message": "Price is invalid"}],
+                    }
+                }
+            },
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="userErrors"):
+        await publisher.update_price(shopify_product_id="123", listed_price=Decimal("-1"))
+
+
+@pytest.mark.asyncio
+async def test_set_availability_to_draft(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.read())
+        return httpx.Response(
+            200,
+            json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123", "status": "DRAFT"}, "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    await publisher.set_availability(shopify_product_id="123", is_available=False)
+    assert len(calls) == 1
+    assert b"DRAFT" in calls[0]
+
+
+@pytest.mark.asyncio
+async def test_set_availability_to_active(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        assert b"ACTIVE" in body
+        return httpx.Response(
+            200,
+            json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123", "status": "ACTIVE"}, "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    await publisher.set_availability(shopify_product_id="123", is_available=True)
+
+
+@pytest.mark.asyncio
+async def test_set_availability_user_errors_raises(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": {"productUpdate": {"product": None, "userErrors": [{"field": ["status"], "message": "bad status"}]}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="userErrors"):
+        await publisher.set_availability(shopify_product_id="123", is_available=False)
+
+
+@pytest.mark.asyncio
+async def test_throttled_request_is_retried_then_succeeds(monkeypatch):
+    """
+    Day 2: a locally-throttled call reuses the exact same retry-with-
+    backoff machinery as a real Shopify 429 -- denied once, then allowed,
+    should behave identically to a transient server error that recovers.
+    """
+    import app.integrations.shopify_admin as shopify_admin_module
+
+    calls = {"n": 0}
+
+    async def _deny_once_then_allow(*a, **kw):
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    monkeypatch.setattr(shopify_admin_module, "try_consume", _deny_once_then_allow)
+
+    import app.core.retry as retry_module
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(retry_module.asyncio, "sleep", _no_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123"}, "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    await publisher.set_availability(shopify_product_id="123", is_available=True)
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_persistently_throttled_request_exhausts_retries_and_raises(monkeypatch):
+    import app.integrations.shopify_admin as shopify_admin_module
+
+    async def _always_deny(*a, **kw):
+        return False
+
+    monkeypatch.setattr(shopify_admin_module, "try_consume", _always_deny)
+
+    import app.core.retry as retry_module
+
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(retry_module.asyncio, "sleep", _no_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("should never reach Shopify -- request should be throttled before sending")
+
+    _install_transport(monkeypatch, handler)
+    publisher = _publisher()
+
+    with pytest.raises(ShopifyAdminError, match="exhausted retries"):
+        await publisher.set_availability(shopify_product_id="123", is_available=True)
+
+
+@pytest.mark.asyncio
+async def test_throttle_uses_configured_capacity_and_refill(monkeypatch):
+    import app.integrations.shopify_admin as shopify_admin_module
+
+    captured = {}
+
+    async def _capture_and_allow(redis_client, key, *, capacity, refill_per_second, now, **kw):
+        captured["capacity"] = capacity
+        captured["refill_per_second"] = refill_per_second
+        captured["key"] = key
+        return True
+
+    monkeypatch.setattr(shopify_admin_module, "try_consume", _capture_and_allow)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": {"productUpdate": {"product": {"id": "gid://shopify/Product/123"}, "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    settings = _settings(
+        SHOPIFY_ADMIN_TOKEN_BUCKET_CAPACITY=7, SHOPIFY_ADMIN_TOKEN_BUCKET_REFILL_PER_SECOND=1.5
+    )
+    publisher = ShopifyPublisher(settings, redis_client=object())
+
+    await publisher.set_availability(shopify_product_id="123", is_available=True)
+
+    assert captured["capacity"] == 7
+    assert captured["refill_per_second"] == 1.5
+    assert captured["key"] == "shopify_admin:api_throttle"

@@ -1,0 +1,102 @@
+"""
+Day 9/10: the product record the publishing pipeline reads/writes.
+Reuses MarketLocale/ProductCategory from the enrichment schema (Day 8) as
+the single source of truth for those enums rather than redefining them
+here — a product's market and category mean the same thing whether
+you're looking at the AI enrichment contract or the stored row.
+"""
+from __future__ import annotations
+
+import enum
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import JSON, Boolean, DateTime, Enum as SAEnum, Integer, Numeric, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, TimestampMixin, enum_values
+from app.schemas.enrichment import MarketLocale, ProductCategory
+
+
+class ProductStatus(str, enum.Enum):
+    PENDING_ENRICHMENT = "pending_enrichment"  # Day 7: webhook-ingested, not yet AI-enriched
+    DRAFT = "draft"
+    ACTIVE = "active"
+    DELETED = "deleted"  # Day 9 quality filter: missing image / trademarked keyword
+    ENRICHMENT_FAILED = "enrichment_failed"  # Day 8: exhausted retries or spend-cap halted
+
+
+class SupplierSource(str, enum.Enum):
+    """
+    Day 11: which supplier the inventory sync daemon is currently reading
+    price/stock from. Starts PRIMARY (AutoDS) and automatically fails over
+    to BACKUP (the Day 3 [HIGH] secondary supplier, e.g. Zendrop/CJ) after
+    too many consecutive sync failures against the primary -- see
+    app/services/inventory_sync.py's decide_should_failover_to_backup().
+    """
+
+    PRIMARY = "primary"
+    BACKUP = "backup"
+
+
+class Product(TimestampMixin, Base):
+    __tablename__ = "products"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_product_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    shopify_product_id: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True, index=True)
+
+    market: Mapped[MarketLocale] = mapped_column(
+        SAEnum(MarketLocale, name="market_locale", values_callable=enum_values)
+    )
+    category: Mapped[ProductCategory] = mapped_column(
+        SAEnum(ProductCategory, name="product_category", values_callable=enum_values)
+    )
+    status: Mapped[ProductStatus] = mapped_column(
+        SAEnum(ProductStatus, name="product_status", values_callable=enum_values),
+        default=ProductStatus.PENDING_ENRICHMENT,
+    )
+
+    # Nullable: these are only populated after Day 8 AI enrichment runs.
+    # A row exists from the moment the webhook lands (source_product_id +
+    # raw_cost + raw_image_urls), before any of these are known.
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    bullet_points: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    seo_search_terms: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    listed_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+
+    raw_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    raw_image_urls: Mapped[list[str]] = mapped_column(JSON, default=list)
+    currency: Mapped[str] = mapped_column(String(3))  # ISO 4217: PKR or USD
+
+    # Verbatim supplier/Shopify title + description -- the actual input Day 8
+    # enrichment reads from. Everything above (title, bullet_points, ...) is
+    # Claude's *output*; these are the raw material it works from.
+    raw_title: Mapped[str] = mapped_column(String(500), default="")
+    raw_description: Mapped[str | None] = mapped_column(Text(), nullable=True)
+
+    requires_full_review: Mapped[bool] = mapped_column(default=False)
+    reviewed_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Day 8/10 pipeline observability: why this product isn't live yet --
+    # an enrichment failure, a quality-filter deletion, or a publish
+    # failure all write here -- and how many enrichment attempts we've
+    # made, so the Celery task can cap retries instead of looping forever
+    # against a permanently-broken source payload.
+    enrichment_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    enrichment_attempts: Mapped[int] = mapped_column(default=0)
+
+    # Day 11: real-time inventory & price sync daemon state. `is_in_stock`
+    # defaults True so products created before this column existed (and
+    # any not yet visited by the sync daemon) aren't treated as out of
+    # stock by default. `inventory_sync_consecutive_failures` drives the
+    # primary -> backup supplier failover decision; reset to 0 on any
+    # successful sync.
+    is_in_stock: Mapped[bool] = mapped_column(Boolean, default=True)
+    supplier_stock_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_inventory_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    inventory_sync_consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    supplier_source: Mapped[SupplierSource] = mapped_column(
+        SAEnum(SupplierSource, name="supplier_source", values_callable=enum_values),
+        default=SupplierSource.PRIMARY,
+    )

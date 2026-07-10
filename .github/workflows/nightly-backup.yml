@@ -1,0 +1,54 @@
+name: Nightly Database Backup
+
+# Day 6 [CRITICAL]: automated nightly Postgres backups. The backup/restore
+# *mechanism* (scripts/backup_database.sh, scripts/restore_database.sh) is
+# built and has been rehearsed against the real local dev database -- see
+# RUNBOOK.md's "Backup & Restore" section. This workflow is the
+# scheduling half, ready to go the moment a real production Postgres
+# instance and its connection string exist (BLOCKED-ON-HUMAN -- no
+# production database exists yet, this app only runs against local
+# docker-compose Postgres today). Until PRODUCTION_DATABASE_URL is set as
+# a repo secret, every scheduled run is a documented, intentional no-op,
+# not a silent failure.
+#
+# Storage note: this uploads the dump as a GitHub Actions artifact, which
+# is enough to prove the automation trigger and pg_dump mechanism work
+# end-to-end, but artifacts expire and aren't meant as durable backup
+# storage -- swap the upload step for a push to S3/GCS/a dedicated backup
+# service once real production infrastructure exists.
+
+on:
+  schedule:
+    # 02:00 UTC daily -- a placeholder low-traffic window; revisit once
+    # real order volume by market/timezone is known.
+    - cron: "0 2 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install PostgreSQL client tools
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Backup production database
+        id: backup
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "PRODUCTION_DATABASE_URL secret not set -- no production database exists yet (see STATUS.md BLOCKED-ON-HUMAN). Skipping."
+            echo "backed_up=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+          pg_dump "$DATABASE_URL" --format=custom > "shopify_automation_${timestamp}.dump"
+          echo "backed_up=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload backup artifact
+        if: steps.backup.outputs.backed_up == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-${{ github.run_id }}
+          path: "*.dump"
+          retention-days: 14

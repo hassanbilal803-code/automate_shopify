@@ -1,0 +1,288 @@
+"""
+Day 7-10: persistence for the product enrichment/pricing/publish pipeline.
+
+Every function takes an already-open AsyncSession rather than opening its
+own -- the caller (a FastAPI request handler or a Celery task's async
+entrypoint) owns the session lifetime and commit/rollback boundary. This
+keeps the repository layer testable against any session (including a
+transaction-per-test rollback fixture) without it knowing which context
+it's running in.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.product import Product, ProductStatus, SupplierSource
+from app.schemas.enrichment import MarketLocale, ProductCategory
+
+
+async def upsert_ingested_product(
+    session: AsyncSession,
+    *,
+    source_product_id: str,
+    market: MarketLocale,
+    category: ProductCategory,
+    raw_cost: Decimal,
+    currency: str,
+    raw_image_urls: list[str],
+    raw_title: str,
+    raw_description: str | None = None,
+) -> Product:
+    """
+    Day 7: called from the product-created webhook. Idempotent on
+    `source_product_id` -- a redelivered webhook (should already be caught
+    by the Redis idempotency guard, but belt-and-suspenders) updates the
+    same row instead of violating the unique constraint or creating a
+    duplicate product.
+
+    Uses Postgres `INSERT ... ON CONFLICT DO UPDATE` rather than
+    select-then-insert-or-update: the latter is a check-then-act race
+    between two concurrent webhook deliveries for the same product.
+    """
+    stmt = (
+        pg_insert(Product)
+        .values(
+            source_product_id=source_product_id,
+            market=market,
+            category=category,
+            status=ProductStatus.PENDING_ENRICHMENT,
+            raw_cost=raw_cost,
+            currency=currency,
+            raw_image_urls=raw_image_urls,
+            raw_title=raw_title,
+            raw_description=raw_description,
+        )
+        .on_conflict_do_update(
+            index_elements=[Product.source_product_id],
+            set_={
+                "raw_cost": raw_cost,
+                "currency": currency,
+                "raw_image_urls": raw_image_urls,
+                "raw_title": raw_title,
+                "raw_description": raw_description,
+            },
+        )
+        .returning(Product)
+    )
+    # populate_existing=True: without it, a second upsert against a
+    # source_product_id whose row is already in this session's identity
+    # map (e.g. a prior call in the same session/request) returns the
+    # *already-loaded* Python object unchanged instead of refreshing it
+    # from the just-updated row -- an ORM-enabled INSERT...RETURNING only
+    # populates attributes on objects it's loading for the first time.
+    result = await session.execute(stmt, execution_options={"populate_existing": True})
+    await session.flush()
+    return result.scalar_one()
+
+
+async def get_by_id(session: AsyncSession, product_id: int) -> Product | None:
+    return await session.get(Product, product_id)
+
+
+async def mark_enrichment_failed(session: AsyncSession, product: Product, *, error: str) -> None:
+    product.status = ProductStatus.ENRICHMENT_FAILED
+    product.enrichment_error = error[:2000]
+    await session.flush()
+
+
+async def record_enrichment_attempt(session: AsyncSession, product: Product) -> None:
+    product.enrichment_attempts += 1
+    await session.flush()
+
+
+async def apply_enrichment(
+    session: AsyncSession,
+    product: Product,
+    *,
+    title: str,
+    bullet_points: list[str],
+    seo_search_terms: list[str],
+    requires_full_review: bool,
+) -> None:
+    product.title = title
+    product.bullet_points = bullet_points
+    product.seo_search_terms = seo_search_terms
+    product.requires_full_review = requires_full_review
+    product.enrichment_error = None
+    await session.flush()
+
+
+async def apply_pricing(session: AsyncSession, product: Product, *, listed_price: Decimal) -> None:
+    product.listed_price = listed_price
+    await session.flush()
+
+
+async def mark_deleted(session: AsyncSession, product: Product, *, reason: str) -> None:
+    product.status = ProductStatus.DELETED
+    product.enrichment_error = reason[:2000]
+    await session.flush()
+
+
+async def mark_pending_review(session: AsyncSession, product: Product) -> None:
+    """Day 8 [HIGH]: regulated categories stop here in Draft, awaiting the human review queue."""
+    product.status = ProductStatus.DRAFT
+    await session.flush()
+
+
+async def mark_reviewed(session: AsyncSession, product: Product) -> None:
+    """
+    Day 8 [HIGH]: a human has approved this held listing (regulated-
+    category hold or the sampling hold) -- clears the review gate so
+    resuming the pipeline (app.tasks.product_pipeline.resume_reviewed_product_async)
+    proceeds straight to publish instead of holding it again.
+    `reviewed_at` is a String column (not a timestamp) by existing
+    design, so this stores an ISO-8601 string.
+    """
+    product.reviewed_at = datetime.now(timezone.utc).isoformat()
+    await session.flush()
+
+
+async def list_pending_review(session: AsyncSession, *, limit: int = 100) -> list[Product]:
+    """
+    Day 8 [HIGH]: the actual "queue" half of the human review queue --
+    without this, scripts/approve_reviewed_product.py can only approve a
+    product a human already happens to know the id of. `DRAFT` is only
+    ever set by mark_pending_review (both the regulated-category gate
+    and the sampling gate), so filtering on status alone is sufficient
+    -- no other code path produces a DRAFT row. Ordered by `id` (oldest
+    held first), same reasoning as list_pending_enrichment.
+    """
+    stmt = select(Product).where(Product.status == ProductStatus.DRAFT).order_by(Product.id).limit(limit)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def mark_published(session: AsyncSession, product: Product, *, shopify_product_id: str) -> None:
+    product.status = ProductStatus.ACTIVE
+    product.shopify_product_id = shopify_product_id
+    await session.flush()
+
+
+async def list_pending_enrichment(session: AsyncSession, *, limit: int = 100) -> list[Product]:
+    # Ordered by `id` (ascending, oldest first for FIFO), not `created_at`:
+    # Postgres's `now()` is transaction time, not per-statement time, so
+    # rows created in the same transaction share an identical `created_at`
+    # -- the auto-increment id reliably reflects insertion order instead.
+    stmt = (
+        select(Product)
+        .where(Product.status == ProductStatus.PENDING_ENRICHMENT)
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def list_never_attempted_pending_enrichment(
+    session: AsyncSession, *, older_than: datetime, limit: int = 500
+) -> list[Product]:
+    """
+    Day 7 [CRITICAL]-adjacent recovery query: a product's row commits with
+    PENDING_ENRICHMENT in the same request that calls
+    process_product_created.delay(product_id) -- if that enqueue (or the
+    broker) drops the message before Celery ever picks it up, the product
+    sits in PENDING_ENRICHMENT forever with no automated retry, since
+    Celery's own retry logic never starts if the task is never received.
+
+    `enrichment_attempts == 0` is what makes this safe to sweep and
+    re-enqueue automatically: `process_pipeline._run_pipeline` increments
+    and commits this counter before any transient-error retry path runs,
+    so a product legitimately mid-retry (e.g. waiting out a Claude
+    spend-cap reset, which can take up to ~24h) always has
+    enrichment_attempts >= 1 and is correctly left alone here -- only a
+    product whose task was never attempted even once matches.
+    """
+    stmt = (
+        select(Product)
+        .where(
+            Product.status == ProductStatus.PENDING_ENRICHMENT,
+            Product.enrichment_attempts == 0,
+            Product.created_at < older_than,
+        )
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def list_active_products_for_sync(session: AsyncSession, *, limit: int = 500) -> list[Product]:
+    """
+    Day 11: only ACTIVE products with a Shopify id are in scope for the
+    inventory sync daemon -- a product still pending enrichment/review
+    has no storefront listing yet for a supplier cost/stock change to
+    affect. Ordered by `id` for a stable, deterministic poll order across
+    daemon runs (oldest-onboarded products synced first).
+    """
+    stmt = (
+        select(Product)
+        .where(Product.status == ProductStatus.ACTIVE, Product.shopify_product_id.is_not(None))
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def apply_inventory_sync(
+    session: AsyncSession,
+    product: Product,
+    *,
+    new_raw_cost: Decimal,
+    new_listed_price: Decimal | None,
+    is_in_stock: bool,
+    stock_quantity: int,
+    synced_at: datetime,
+) -> None:
+    """
+    Day 11: persists a successful sync cycle's result. `new_listed_price`
+    of `None` (product has no price yet) leaves `listed_price` untouched
+    rather than writing `None` over an existing value. Resets the
+    consecutive-failure counter -- any success, even after prior
+    failures, means the current supplier is reachable again.
+    """
+    product.raw_cost = new_raw_cost
+    if new_listed_price is not None:
+        product.listed_price = new_listed_price
+    product.is_in_stock = is_in_stock
+    product.supplier_stock_quantity = stock_quantity
+    product.last_inventory_synced_at = synced_at
+    product.inventory_sync_consecutive_failures = 0
+    await session.flush()
+
+
+async def record_inventory_sync_failure(session: AsyncSession, product: Product) -> int:
+    """
+    Day 25 failover drill: an atomic SQL increment, not a read-then-write
+    on the ORM attribute. Two genuinely concurrent executions of the
+    same at-least-once Celery task (e.g. a redelivery racing the
+    original invocation before it finishes) would otherwise both read
+    the same starting count and each write back count+1, silently
+    losing one of the two increments. Returns the new count and updates
+    the in-memory `product` object to match, since an UPDATE issued
+    through Core doesn't automatically refresh an already-loaded ORM
+    attribute the way flush() does for attribute writes.
+    """
+    stmt = (
+        update(Product)
+        .where(Product.id == product.id)
+        .values(inventory_sync_consecutive_failures=Product.inventory_sync_consecutive_failures + 1)
+        .returning(Product.inventory_sync_consecutive_failures)
+    )
+    result = await session.execute(stmt)
+    new_count = result.scalar_one()
+    product.inventory_sync_consecutive_failures = new_count
+    await session.flush()
+    return new_count
+
+
+async def set_supplier_source(session: AsyncSession, product: Product, *, source: SupplierSource) -> None:
+    """Day 11: flips a product to the backup supplier after too many consecutive primary-source failures."""
+    product.supplier_source = source
+    product.inventory_sync_consecutive_failures = 0
+    await session.flush()

@@ -1,0 +1,1336 @@
+"""
+Repository-layer integration tests against a real Postgres. Unlike the rest
+of the suite (which fakes Redis/DB at the boundary so it runs anywhere),
+these exercise `sqlalchemy.dialects.postgresql.insert(...).on_conflict_do_*`
+-- a Postgres-dialect construct that can't be faked with a plain mock and
+doesn't run against SQLite. CI provisions a Postgres service and runs
+`alembic upgrade head` before pytest (see .github/workflows/ci.yml); locally,
+`docker compose up -d && alembic upgrade head` (per README.md) does the same.
+
+Each test runs inside a transaction that's rolled back afterward, so tests
+don't need to truncate tables or leak state into each other.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from app.core.config import get_settings
+from app.models.ad_copy import AdCopyComplianceStatus
+from app.models.order import OrderStatus
+from app.models.product import ProductStatus, SupplierSource
+from app.models.whatsapp_message import MessageDirection
+from app.models.guardrail_alert import AlertSeverity
+from app.repositories import (
+    ad_copy_repo,
+    blacklist_repo,
+    dashboard_repo,
+    guardrail_alert_repo,
+    order_line_item_repo,
+    order_repo,
+    product_repo,
+    whatsapp_repo,
+)
+from app.schemas.enrichment import MarketLocale, ProductCategory
+from app.services import rto_financial
+from app.services.fraud import RiskTag
+from app.webhooks.shopify_mapping import ParsedLineItem
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def db_session():
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url)
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        await engine.dispose()
+        pytest.skip(f"no live Postgres reachable at {settings.database_url}: {exc}")
+
+    async with engine.connect() as conn:
+        trans = await conn.begin()
+        session = AsyncSession(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+        try:
+            yield session
+        finally:
+            await session.close()
+            await trans.rollback()
+    await engine.dispose()
+
+
+class TestProductRepo:
+    async def test_upsert_creates_then_updates_on_conflict(self, db_session):
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Original title",
+        )
+        assert product.raw_cost == Decimal("5.00")
+        first_id = product.id
+
+        updated = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("7.50"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/b.jpg"],
+            raw_title="Original title",
+        )
+        assert updated.id == first_id
+        assert updated.raw_cost == Decimal("7.50")
+        assert updated.raw_image_urls == ["https://cdn.example.com/b.jpg"]
+
+    async def test_pipeline_state_transitions(self, db_session):
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            category=ProductCategory.TOYS,
+            raw_cost=Decimal("500"),
+            currency="PKR",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Toy car",
+        )
+
+        await product_repo.apply_enrichment(
+            db_session,
+            product,
+            title="Remote Control Toy Car",
+            bullet_points=["Fast", "Durable", "Fun"],
+            seo_search_terms=["toy car", "rc car", "kids toy"],
+            requires_full_review=False,
+        )
+        assert product.title == "Remote Control Toy Car"
+
+        await product_repo.apply_pricing(db_session, product, listed_price=Decimal("1450"))
+        assert product.listed_price == Decimal("1450")
+
+        await product_repo.mark_published(db_session, product, shopify_product_id="gid://shopify/Product/999")
+        assert product.status.value == "active"
+        assert product.shopify_product_id == "gid://shopify/Product/999"
+
+    async def test_get_by_id_returns_none_for_missing_row(self, db_session):
+        assert await product_repo.get_by_id(db_session, 9_999_999) is None
+
+    async def test_mark_reviewed_sets_a_timestamp_string(self, db_session):
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-reviewed-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HEALTH,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Health Widget",
+        )
+        assert product.reviewed_at is None
+
+        await product_repo.mark_reviewed(db_session, product)
+
+        assert product.reviewed_at is not None
+        # Stored as an ISO-8601 string (existing column type), not a datetime object.
+        assert isinstance(product.reviewed_at, str)
+        from datetime import datetime as _datetime
+
+        _datetime.fromisoformat(product.reviewed_at)  # must not raise
+
+    async def test_list_pending_review_returns_only_held_products(self, db_session):
+        held = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-pending-review-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HEALTH,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Held Health Widget",
+        )
+        await product_repo.mark_pending_review(db_session, held)
+
+        not_held = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-pending-review-2",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Not Held Home Widget",
+        )
+
+        pending = await product_repo.list_pending_review(db_session, limit=500)
+        pending_ids = {p.id for p in pending}
+
+        assert held.id in pending_ids
+        assert not_held.id not in pending_ids
+        assert all(p.status == ProductStatus.DRAFT for p in pending)
+
+    async def test_list_never_attempted_pending_enrichment_excludes_recent_and_retrying_rows(self, db_session):
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+
+        never_attempted_but_recent = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-stale-recent-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Just-Created Widget",
+        )
+
+        never_attempted_and_stale = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-stale-old-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Lost-Enqueue Widget",
+        )
+        await db_session.execute(
+            text("UPDATE products SET created_at = :ts WHERE id = :id"),
+            {"ts": datetime.now(timezone.utc) - timedelta(hours=2), "id": never_attempted_and_stale.id},
+        )
+        await db_session.refresh(never_attempted_and_stale)
+
+        stale_but_legitimately_retrying = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="repo-test-stale-retrying-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Spend-Cap-Waiting Widget",
+        )
+        await db_session.execute(
+            text("UPDATE products SET created_at = :ts, enrichment_attempts = 1 WHERE id = :id"),
+            {"ts": datetime.now(timezone.utc) - timedelta(hours=2), "id": stale_but_legitimately_retrying.id},
+        )
+        await db_session.refresh(stale_but_legitimately_retrying)
+
+        stale = await product_repo.list_never_attempted_pending_enrichment(db_session, older_than=cutoff, limit=500)
+        stale_ids = {p.id for p in stale}
+
+        assert never_attempted_and_stale.id in stale_ids
+        assert never_attempted_but_recent.id not in stale_ids
+        assert stale_but_legitimately_retrying.id not in stale_ids
+
+
+class TestInventorySync:
+    async def _make_active_product(self, db_session, source_product_id: str):
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id=source_product_id,
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Test Product",
+        )
+        await product_repo.apply_pricing(db_session, product, listed_price=Decimal("19.99"))
+        await product_repo.mark_published(db_session, product, shopify_product_id="gid://shopify/Product/123")
+        return product
+
+    async def test_list_active_products_for_sync_excludes_unpublished(self, db_session):
+        active = await self._make_active_product(db_session, "inv-sync-active-1")
+        await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="inv-sync-pending-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Still pending enrichment",
+        )
+
+        candidates = await product_repo.list_active_products_for_sync(db_session, limit=500)
+        candidate_ids = {p.id for p in candidates}
+        assert active.id in candidate_ids
+        assert all(p.status.value == "active" for p in candidates)
+        assert all(p.shopify_product_id is not None for p in candidates)
+
+    async def test_apply_inventory_sync_updates_cost_price_stock_and_resets_failures(self, db_session):
+        product = await self._make_active_product(db_session, "inv-sync-apply-1")
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        assert product.inventory_sync_consecutive_failures == 2
+
+        synced_at = datetime.now(timezone.utc)
+        await product_repo.apply_inventory_sync(
+            db_session,
+            product,
+            new_raw_cost=Decimal("6.50"),
+            new_listed_price=Decimal("24.99"),
+            is_in_stock=False,
+            stock_quantity=0,
+            synced_at=synced_at,
+        )
+
+        assert product.raw_cost == Decimal("6.50")
+        assert product.listed_price == Decimal("24.99")
+        assert product.is_in_stock is False
+        assert product.supplier_stock_quantity == 0
+        assert product.last_inventory_synced_at == synced_at
+        assert product.inventory_sync_consecutive_failures == 0
+
+    async def test_apply_inventory_sync_with_no_price_leaves_existing_price_untouched(self, db_session):
+        product = await self._make_active_product(db_session, "inv-sync-apply-2")
+        original_price = product.listed_price
+
+        await product_repo.apply_inventory_sync(
+            db_session,
+            product,
+            new_raw_cost=Decimal("7.00"),
+            new_listed_price=None,
+            is_in_stock=True,
+            stock_quantity=10,
+            synced_at=datetime.now(timezone.utc),
+        )
+
+        assert product.listed_price == original_price
+        assert product.raw_cost == Decimal("7.00")
+
+    async def test_record_inventory_sync_failure_increments(self, db_session):
+        product = await self._make_active_product(db_session, "inv-sync-fail-1")
+        assert product.inventory_sync_consecutive_failures == 0
+
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        assert product.inventory_sync_consecutive_failures == 1
+
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        assert product.inventory_sync_consecutive_failures == 2
+
+    async def test_set_supplier_source_switches_and_resets_failure_count(self, db_session):
+        product = await self._make_active_product(db_session, "inv-sync-failover-1")
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        await product_repo.record_inventory_sync_failure(db_session, product)
+        assert product.supplier_source == SupplierSource.PRIMARY
+
+        await product_repo.set_supplier_source(db_session, product, source=SupplierSource.BACKUP)
+
+        assert product.supplier_source == SupplierSource.BACKUP
+        assert product.inventory_sync_consecutive_failures == 0
+
+
+class TestOrderRepo:
+    async def test_create_order_is_idempotent_on_shopify_order_id(self, db_session):
+        first = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-1",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155551234",
+            address_line="1 Market St",
+            subtotal=Decimal("19.99"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        assert first.status == OrderStatus.PENDING_CONFIRMATION
+
+        second = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-1",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155559999",  # different phone -- should be ignored on conflict
+            address_line="different address",
+            subtotal=Decimal("1.00"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        assert second.id == first.id
+        assert second.customer_phone == "+14155551234"  # unchanged from the first delivery
+
+    async def test_high_risk_hold_sets_status(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03001234567",
+            address_line="House 1 Street A",
+            subtotal=Decimal("1000"),
+            currency="PKR",
+            risk_tag=RiskTag.HIGH_RISK_HOLD,
+        )
+        assert order.status == OrderStatus.HIGH_RISK_HOLD
+        assert order.risk_tag == RiskTag.HIGH_RISK_HOLD
+
+    async def test_whatsapp_opt_in_persisted(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-optin",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211234567",
+            address_line="House 5 Street 2",
+            subtotal=Decimal("800"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+            whatsapp_opt_in=True,
+        )
+        assert order.whatsapp_opt_in is True
+
+    async def test_get_pending_confirmation_by_phone_matches_normalized(self, db_session):
+        await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-phone-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="0300-1112222",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        found = await order_repo.get_pending_confirmation_by_phone(db_session, "923001112222")
+        assert found is not None
+        assert found.shopify_order_id == "repo-order-phone-1"
+
+    async def test_get_pending_confirmation_by_phone_ignores_resolved_orders(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-phone-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211119999",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_confirmed(db_session, order)
+        found = await order_repo.get_pending_confirmation_by_phone(db_session, "03211119999")
+        assert found is None
+
+    async def test_mark_confirmed_and_cancelled(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-confirm",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155550000",
+            address_line="addr",
+            subtotal=Decimal("10"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_confirmed(db_session, order)
+        assert order.status == OrderStatus.CONFIRMED
+
+        order2 = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-cancel",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155550001",
+            address_line="addr",
+            subtotal=Decimal("10"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_cancelled(db_session, order2)
+        assert order2.status == OrderStatus.CANCELLED
+
+    async def test_update_last_customer_message_at(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-window",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155550002",
+            address_line="addr",
+            subtotal=Decimal("10"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        assert order.last_customer_message_at is None
+        now = datetime.now(timezone.utc)
+        await order_repo.update_last_customer_message_at(db_session, order, at=now)
+        assert order.last_customer_message_at is not None
+
+    async def test_mark_rto_recomputes_net_profit(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230000",
+            address_line="addr",
+            subtotal=Decimal("1000"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.apply_fulfillment_summary(
+            db_session, order, fulfillment_group_count=1, estimated_net_profit=Decimal("300.00")
+        )
+
+        await order_repo.mark_rto(db_session, order, rto_penalty=Decimal("200"))
+
+        assert order.status == OrderStatus.RTO
+        assert order.rto_penalty == Decimal("200")
+        assert order.estimated_net_profit == Decimal("100.00")
+
+    async def test_mark_rto_leaves_indeterminate_profit_as_none(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230001",
+            address_line="addr",
+            subtotal=Decimal("1000"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        # estimated_net_profit was never set (still None, the default) --
+        # simulates an order whose cost data was incomplete at Day 15 time.
+        await order_repo.mark_rto(db_session, order, rto_penalty=Decimal("200"))
+        assert order.status == OrderStatus.RTO
+        assert order.rto_penalty == Decimal("200")
+        assert order.estimated_net_profit is None
+
+    async def test_apply_courier_waybill_with_quoted_fee(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-waybill-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230002",
+            address_line="addr",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        generated_at = datetime.now(timezone.utc)
+        await order_repo.apply_courier_waybill(
+            db_session,
+            order,
+            waybill_number="TRX-9988",
+            courier_name="trax",
+            quoted_fee=Decimal("220.00"),
+            generated_at=generated_at,
+        )
+        assert order.waybill_number == "TRX-9988"
+        assert order.courier_name == "trax"
+        assert order.courier_fee == Decimal("220.00")
+        assert order.courier_waybill_generated_at == generated_at
+
+    async def test_apply_courier_waybill_with_no_quoted_fee_leaves_courier_fee_untouched(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-waybill-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230003",
+            address_line="addr",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        assert order.courier_fee is None
+
+        await order_repo.apply_courier_waybill(
+            db_session,
+            order,
+            waybill_number="TRX-9989",
+            courier_name="trax",
+            quoted_fee=None,
+            generated_at=datetime.now(timezone.utc),
+        )
+        assert order.waybill_number == "TRX-9989"
+        assert order.courier_fee is None
+
+    async def _backdate_updated_at(self, db_session, order, *, days_ago: int) -> None:
+        """No repo function backdates a timestamp (not a normal business operation) -- raw SQL for this test only."""
+        await db_session.execute(
+            text("UPDATE orders SET updated_at = :new_updated_at WHERE id = :id"),
+            {"new_updated_at": datetime.now(timezone.utc) - timedelta(days=days_ago), "id": order.id},
+        )
+        await db_session.flush()
+
+    async def test_scrub_expired_order_pii_scrubs_old_terminal_orders(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-pii-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230010",
+            address_line="123 Real Street",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_rto(db_session, order, rto_penalty=Decimal("200"))
+        await self._backdate_updated_at(db_session, order, days_ago=200)
+
+        scrubbed = await order_repo.scrub_expired_order_pii(db_session, retention_days=180)
+        assert scrubbed == 1
+
+        await db_session.refresh(order)
+        assert order.customer_phone == "[REDACTED]"
+        assert order.address_line == "[REDACTED]"
+        # Financial/accounting fields survive the scrub.
+        assert order.subtotal == Decimal("1500")
+        assert order.rto_penalty == Decimal("200")
+        assert order.status == OrderStatus.RTO
+
+    async def test_scrub_leaves_recent_terminal_orders_untouched(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-pii-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230011",
+            address_line="456 Real Street",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_rto(db_session, order, rto_penalty=Decimal("200"))
+        # No backdating -- this order just became terminal, well within the retention window.
+
+        scrubbed = await order_repo.scrub_expired_order_pii(db_session, retention_days=180)
+        assert scrubbed == 0
+        assert order.customer_phone == "03211230011"
+
+    async def test_scrub_leaves_active_orders_untouched_regardless_of_age(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-pii-3",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230012",
+            address_line="789 Real Street",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        # Still PENDING_CONFIRMATION -- never marked to any terminal status.
+        await self._backdate_updated_at(db_session, order, days_ago=400)
+
+        scrubbed = await order_repo.scrub_expired_order_pii(db_session, retention_days=180)
+        assert scrubbed == 0
+        assert order.customer_phone == "03211230012"
+
+    async def test_scrub_is_idempotent_on_rerun(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-pii-4",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230013",
+            address_line="1 Real Street",
+            subtotal=Decimal("1500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_cancelled(db_session, order)
+        await self._backdate_updated_at(db_session, order, days_ago=200)
+
+        first_run = await order_repo.scrub_expired_order_pii(db_session, retention_days=180)
+        assert first_run == 1
+
+        second_run = await order_repo.scrub_expired_order_pii(db_session, retention_days=180)
+        assert second_run == 0
+
+    async def test_find_by_normalized_phone_matches_regardless_of_format(self, db_session):
+        await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-dsr-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="0300-1234599",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        found = await order_repo.find_by_normalized_phone(db_session, normalized_phone="+923001234599")
+        assert len(found) == 1
+        assert found[0].shopify_order_id == "repo-order-dsr-1"
+
+    async def test_find_by_normalized_phone_finds_old_and_resolved_orders_too(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-dsr-2",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03001234588",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_rto(db_session, order, rto_penalty=Decimal("200"))
+        await self._backdate_updated_at(db_session, order, days_ago=1000)
+
+        # Unlike get_pending_confirmation_by_phone (status-scoped), this
+        # must still find a very old, fully-resolved order.
+        found = await order_repo.find_by_normalized_phone(db_session, normalized_phone="+923001234588")
+        assert len(found) == 1
+        assert found[0].status == OrderStatus.RTO
+
+    async def test_erase_order_pii_now_ignores_age_and_status(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-dsr-3",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03001234577",
+            address_line="Real Address",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        # Still PENDING_CONFIRMATION, brand new -- erase_order_pii_now
+        # itself has no eligibility check (that's the caller's job via
+        # app.services.data_subject_requests.decide_order_erasure); it
+        # unconditionally does what it's told.
+        await order_repo.erase_order_pii_now(db_session, order)
+        assert order.customer_phone == "[REDACTED]"
+        assert order.address_line == "[REDACTED]"
+
+
+class TestRtoFinancial:
+    async def test_apply_rto_to_order_marks_order_and_blacklists_phone(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-3",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230099",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.apply_fulfillment_summary(
+            db_session, order, fulfillment_group_count=1, estimated_net_profit=Decimal("50.00")
+        )
+
+        await rto_financial.apply_rto_to_order(db_session, order, rto_penalty=Decimal("200"))
+
+        assert order.status == OrderStatus.RTO
+        assert order.estimated_net_profit == Decimal("-150.00")
+
+        phones = await blacklist_repo.get_all_normalized_phones(db_session)
+        assert "+923211230099" in phones
+
+    async def test_apply_rto_to_order_increments_repeat_offender(self, db_session):
+        order1 = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-4a",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230100",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        order2 = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-4b",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230100",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await rto_financial.apply_rto_to_order(db_session, order1, rto_penalty=Decimal("200"))
+        await rto_financial.apply_rto_to_order(db_session, order2, rto_penalty=Decimal("200"))
+
+        result = await db_session.execute(
+            text("SELECT rto_count FROM rto_blacklist_entries WHERE normalized_phone = :p"),
+            {"p": "+923211230100"},
+        )
+        assert result.scalar_one() == 2
+
+    async def test_apply_rto_to_order_clips_implausible_penalty_and_alerts(self, db_session):
+        """
+        Production bar: "every ... financial formula (pricing, RTO
+        penalties) has an explicit, testable ceiling." A courier-reported
+        figure far outside the plausible range must not be applied as-is
+        -- the order/blacklist state is still recorded (the return event
+        itself is real), but the financial figure is clipped and a
+        CRITICAL alert fired.
+        """
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-implausible-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230200",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.apply_fulfillment_summary(
+            db_session, order, fulfillment_group_count=1, estimated_net_profit=Decimal("50.00")
+        )
+
+        await rto_financial.apply_rto_to_order(db_session, order, rto_penalty=Decimal("50000"))
+
+        assert order.status == OrderStatus.RTO
+        # Clipped to the default ceiling (1000), not the raw 50000 reported.
+        assert order.rto_penalty == Decimal("1000")
+        assert order.estimated_net_profit == Decimal("50.00") - Decimal("1000")
+
+        phones = await blacklist_repo.get_all_normalized_phones(db_session)
+        assert "+923211230200" in phones
+
+        alerts = await guardrail_alert_repo.list_recent(db_session, limit=10)
+        matching = [a for a in alerts if a.name == "rto_penalty_implausible"]
+        assert len(matching) == 1
+        assert matching[0].context["reported_rto_penalty"] == "50000"
+
+    async def test_apply_rto_to_order_clips_negative_penalty_to_zero(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-negative-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230300",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.apply_fulfillment_summary(
+            db_session, order, fulfillment_group_count=1, estimated_net_profit=Decimal("50.00")
+        )
+
+        await rto_financial.apply_rto_to_order(db_session, order, rto_penalty=Decimal("-25"))
+
+        assert order.rto_penalty == Decimal("0")
+        assert order.estimated_net_profit == Decimal("50.00")
+
+    async def test_apply_rto_to_order_within_plausible_range_does_not_alert(self, db_session):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="repo-order-rto-plausible-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="03211230400",
+            address_line="addr",
+            subtotal=Decimal("500"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+
+        await rto_financial.apply_rto_to_order(db_session, order, rto_penalty=Decimal("200"))
+
+        assert order.rto_penalty == Decimal("200")
+        alerts = await guardrail_alert_repo.list_recent(db_session, limit=10)
+        assert not [a for a in alerts if a.name == "rto_penalty_implausible"]
+
+
+class TestWhatsAppRepo:
+    async def test_log_message_roundtrip(self, db_session):
+        entry = await whatsapp_repo.log_message(
+            db_session,
+            phone="+923001234567",
+            direction=MessageDirection.INBOUND,
+            body="confirm",
+            confidence=0.95,
+            routed_to_human=False,
+        )
+        assert entry.id is not None
+        assert entry.direction == MessageDirection.INBOUND
+        assert entry.confidence == 0.95
+
+    async def test_purge_expired_messages_deletes_only_old_rows(self, db_session):
+        old_entry = await whatsapp_repo.log_message(
+            db_session, phone="+923001234567", direction=MessageDirection.INBOUND, body="old message"
+        )
+        # Backdate created_at directly -- log_message always writes "now", so
+        # simulating an aged row requires bypassing the ORM default. Refresh
+        # afterward so the in-memory object's created_at matches the DB,
+        # otherwise the ORM-enabled DELETE's identity-map synchronization
+        # ("evaluate" strategy) checks the *stale* Python-side attribute
+        # against the cutoff and won't realize this object should expunge.
+        await db_session.execute(
+            text("UPDATE whatsapp_message_logs SET created_at = :ts WHERE id = :id"),
+            {"ts": datetime.now(timezone.utc) - timedelta(days=40), "id": old_entry.id},
+        )
+        await db_session.refresh(old_entry)
+        recent_entry = await whatsapp_repo.log_message(
+            db_session, phone="+923001234567", direction=MessageDirection.INBOUND, body="recent message"
+        )
+
+        deleted_count = await whatsapp_repo.purge_expired_messages(db_session, retention_days=30)
+        assert deleted_count >= 1
+
+        # Query the raw row count directly rather than session.get() --
+        # sidesteps any remaining ORM identity-map subtlety and asserts
+        # what actually matters: the row is gone from the database.
+        remaining_count = await db_session.execute(
+            text("SELECT COUNT(*) FROM whatsapp_message_logs WHERE id = :id"), {"id": recent_entry.id}
+        )
+        assert remaining_count.scalar_one() == 1
+        purged_count = await db_session.execute(
+            text("SELECT COUNT(*) FROM whatsapp_message_logs WHERE id = :id"), {"id": old_entry.id}
+        )
+        assert purged_count.scalar_one() == 0
+
+    async def test_find_by_normalized_phone_matches_regardless_of_stored_format(self, db_session):
+        await whatsapp_repo.log_message(
+            db_session, phone="923001234566", direction=MessageDirection.INBOUND, body="hello"
+        )
+        found = await whatsapp_repo.find_by_normalized_phone(db_session, normalized_phone="+923001234566")
+        assert len(found) == 1
+        assert found[0].body == "hello"
+
+    async def test_delete_by_normalized_phone_removes_only_matching_messages(self, db_session):
+        await whatsapp_repo.log_message(
+            db_session, phone="923001234555", direction=MessageDirection.INBOUND, body="from subject"
+        )
+        other = await whatsapp_repo.log_message(
+            db_session, phone="923009999999", direction=MessageDirection.INBOUND, body="from someone else"
+        )
+
+        deleted = await whatsapp_repo.delete_by_normalized_phone(db_session, normalized_phone="+923001234555")
+        assert deleted == 1
+
+        remaining = await db_session.execute(
+            text("SELECT COUNT(*) FROM whatsapp_message_logs WHERE id = :id"), {"id": other.id}
+        )
+        assert remaining.scalar_one() == 1
+
+    async def test_delete_by_normalized_phone_with_no_match_returns_zero(self, db_session):
+        deleted = await whatsapp_repo.delete_by_normalized_phone(db_session, normalized_phone="+923000000000")
+        assert deleted == 0
+
+    async def test_list_pending_human_review_excludes_non_flagged_and_resolved_orders(self, db_session):
+        pending_order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="whatsapp-hitl-pending-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="+923001112222",
+            address_line="House 1 Street A",
+            subtotal=Decimal("1000"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        resolved_order = await order_repo.create_order(
+            db_session,
+            shopify_order_id="whatsapp-hitl-resolved-1",
+            market=MarketLocale.PAKISTAN_DOMESTIC,
+            customer_phone="+923001113333",
+            address_line="House 2 Street B",
+            subtotal=Decimal("1000"),
+            currency="PKR",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_confirmed(db_session, resolved_order)
+
+        await whatsapp_repo.log_message(
+            db_session,
+            order_id=pending_order.id,
+            phone=pending_order.customer_phone,
+            direction=MessageDirection.INBOUND,
+            body="maybe cancel? not sure",
+            confidence=0.5,
+            routed_to_human=True,
+        )
+        # Same order, a confident reply that should never show up in the queue.
+        await whatsapp_repo.log_message(
+            db_session,
+            order_id=pending_order.id,
+            phone=pending_order.customer_phone,
+            direction=MessageDirection.INBOUND,
+            body="confirm",
+            confidence=0.95,
+            routed_to_human=False,
+        )
+        # Flagged, but the order was already resolved by the time this ran --
+        # must not appear in a human's pending queue.
+        await whatsapp_repo.log_message(
+            db_session,
+            order_id=resolved_order.id,
+            phone=resolved_order.customer_phone,
+            direction=MessageDirection.INBOUND,
+            body="ambiguous reply after resolution",
+            confidence=0.4,
+            routed_to_human=True,
+        )
+
+        pending = await whatsapp_repo.list_pending_human_review(db_session, limit=500)
+
+        assert [entry.order_id for entry in pending] == [pending_order.id]
+        assert pending[0].body == "maybe cancel? not sure"
+
+
+class TestOrderLineItemRepo:
+    async def _make_order(self, db_session, shopify_order_id: str) -> object:
+        return await order_repo.create_order(
+            db_session,
+            shopify_order_id=shopify_order_id,
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="+14155550009",
+            address_line="addr",
+            subtotal=Decimal("100"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+
+    async def test_create_line_items_resolves_cost_from_known_product(self, db_session):
+        await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="line-item-known-product",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("7.50"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Known Product",
+        )
+        order = await self._make_order(db_session, "line-item-order-1")
+
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [
+                ParsedLineItem(
+                    source_product_id="line-item-known-product",
+                    vendor="VendorA",
+                    quantity=2,
+                    unit_price=Decimal("20.00"),
+                )
+            ],
+        )
+        assert len(items) == 1
+        assert items[0].unit_cost == Decimal("7.50")
+        assert items[0].vendor == "VendorA"
+
+    async def test_create_line_items_null_cost_for_unknown_product(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-2")
+
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [ParsedLineItem(source_product_id="never-ingested", vendor="VendorB", quantity=1, unit_price=Decimal("5.00"))],
+        )
+        assert items[0].unit_cost is None
+
+    async def test_get_line_items_for_order(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-3")
+        await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [
+                ParsedLineItem(source_product_id="p1", vendor="VendorA", quantity=1, unit_price=Decimal("1.00")),
+                ParsedLineItem(source_product_id="p2", vendor="VendorB", quantity=1, unit_price=Decimal("2.00")),
+            ],
+        )
+        fetched = await order_line_item_repo.get_line_items_for_order(db_session, order.id)
+        assert len(fetched) == 2
+
+    async def test_apply_fulfillment_summary_persists_on_order(self, db_session):
+        order = await self._make_order(db_session, "line-item-order-4")
+        await order_repo.apply_fulfillment_summary(
+            db_session, order, fulfillment_group_count=2, estimated_net_profit=Decimal("15.50")
+        )
+        assert order.fulfillment_group_count == 2
+        assert order.estimated_net_profit == Decimal("15.50")
+
+
+class TestBlacklistRepo:
+    async def test_add_or_increment_creates_then_increments(self, db_session):
+        entry = await blacklist_repo.add_or_increment(db_session, phone="03001234567", reason="RTO x1")
+        assert entry.rto_count == 1
+
+        entry_again = await blacklist_repo.add_or_increment(db_session, phone="+923001234567", reason="RTO x2")
+        assert entry_again.id == entry.id
+        assert entry_again.rto_count == 2
+        assert entry_again.reason == "RTO x2"
+
+    async def test_get_all_normalized_phones(self, db_session):
+        await blacklist_repo.add_or_increment(db_session, phone="03111234567", reason="RTO")
+        phones = await blacklist_repo.get_all_normalized_phones(db_session)
+        assert "+923111234567" in phones
+
+
+class TestAdCopyRepo:
+    async def _make_product(self, db_session, source_product_id: str):
+        return await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id=source_product_id,
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Test Product",
+        )
+
+    async def test_create_ad_copy_roundtrip(self, db_session):
+        product = await self._make_product(db_session, "ad-copy-product-1")
+        entry = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Fast Wireless Charger",
+            body="Charges your phone in under two hours.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+        )
+        assert entry.id is not None
+        assert entry.compliance_status == AdCopyComplianceStatus.COMPLIANT
+        assert entry.rewrite_attempts == 0
+
+    async def test_get_by_product_id_returns_most_recent(self, db_session):
+        product = await self._make_product(db_session, "ad-copy-product-2")
+        await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="First Draft",
+            body="First body text here.",
+            compliance_status=AdCopyComplianceStatus.NEEDS_REVIEW,
+            rewrite_attempts=3,
+        )
+        await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Second Draft",
+            body="Second body text here.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=1,
+        )
+
+        latest = await ad_copy_repo.get_by_product_id(db_session, product.id)
+        assert latest is not None
+        assert latest.headline == "Second Draft"
+
+    async def test_get_by_product_id_returns_none_when_absent(self, db_session):
+        assert await ad_copy_repo.get_by_product_id(db_session, 9_999_999) is None
+
+    async def test_list_pending_review_returns_only_unreviewed_regulated_entries(self, db_session):
+        product = await self._make_product(db_session, "ad-copy-product-pending-review-1")
+
+        needs_review = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Regulated Draft",
+            body="Awaiting human moderation.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=True,
+        )
+        not_regulated = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Non-Regulated Draft",
+            body="Never needed a human look.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=False,
+        )
+        already_reviewed = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Already Reviewed Draft",
+            body="A human already looked at this one.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=True,
+        )
+        await ad_copy_repo.mark_reviewed(db_session, already_reviewed)
+
+        pending = await ad_copy_repo.list_pending_review(db_session, limit=500)
+        pending_ids = {entry.id for entry in pending}
+
+        assert needs_review.id in pending_ids
+        assert not_regulated.id not in pending_ids
+        assert already_reviewed.id not in pending_ids
+
+    async def test_mark_reviewed_sets_an_iso_timestamp_string(self, db_session):
+        product = await self._make_product(db_session, "ad-copy-product-mark-reviewed-1")
+        entry = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Regulated Draft",
+            body="Awaiting human moderation.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=True,
+        )
+        assert entry.reviewed_at is None
+
+        await ad_copy_repo.mark_reviewed(db_session, entry)
+
+        assert entry.reviewed_at is not None
+        from datetime import datetime as _datetime
+
+        _datetime.fromisoformat(entry.reviewed_at)  # must not raise
+
+    async def test_list_pending_review_also_includes_needs_review_regardless_of_regulated_flag(self, db_session):
+        """
+        Distinct from requires_full_review's regulated-category gate:
+        NEEDS_REVIEW means the keyword filter itself rejected the draft
+        after exhausting rewrite attempts -- this must surface for *any*
+        product, not just regulated ones, per AdCopyComplianceStatus's
+        own docstring ("a human must write this one").
+        """
+        product = await self._make_product(db_session, "ad-copy-product-needs-review-1")
+
+        needs_review_non_regulated = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Guaranteed Cure Widget",
+            body="This miracle cure never got fixed.",
+            compliance_status=AdCopyComplianceStatus.NEEDS_REVIEW,
+            rewrite_attempts=3,
+            requires_full_review=False,
+        )
+        compliant_non_regulated = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Fine Widget",
+            body="Perfectly compliant copy.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=False,
+        )
+
+        pending = await ad_copy_repo.list_pending_review(db_session, limit=500)
+        pending_ids = {entry.id for entry in pending}
+
+        assert needs_review_non_regulated.id in pending_ids
+        assert compliant_non_regulated.id not in pending_ids
+
+    async def test_rewrite_and_mark_reviewed_updates_text_status_and_timestamp(self, db_session):
+        product = await self._make_product(db_session, "ad-copy-product-rewrite-1")
+        entry = await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Guaranteed Cure Widget",
+            body="This miracle cure still violates.",
+            compliance_status=AdCopyComplianceStatus.NEEDS_REVIEW,
+            rewrite_attempts=3,
+            requires_full_review=False,
+        )
+
+        await ad_copy_repo.rewrite_and_mark_reviewed(
+            db_session,
+            entry,
+            headline="Reliable Widget",
+            body="Genuinely helpful, compliant copy.",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+        )
+
+        assert entry.headline == "Reliable Widget"
+        assert entry.body == "Genuinely helpful, compliant copy."
+        assert entry.compliance_status == AdCopyComplianceStatus.COMPLIANT
+        assert entry.reviewed_at is not None
+
+        # And it must no longer show up in the pending-review queue.
+        pending = await ad_copy_repo.list_pending_review(db_session, limit=500)
+        assert entry.id not in {e.id for e in pending}
+
+
+class TestGuardrailAlertRepo:
+    async def test_create_alert_roundtrip(self, db_session):
+        entry = await guardrail_alert_repo.create_alert(
+            db_session,
+            name="claude_daily_spend_cap",
+            severity=AlertSeverity.CRITICAL,
+            message="Claude daily spend cap exceeded: $25.00 >= $25.00",
+            context={"spend_so_far": "25.00", "cap": "25.00"},
+        )
+        assert entry.id is not None
+        assert entry.severity == AlertSeverity.CRITICAL
+        assert entry.context == {"spend_so_far": "25.00", "cap": "25.00"}
+
+    async def test_list_recent_returns_newest_first(self, db_session):
+        await guardrail_alert_repo.create_alert(
+            db_session, name="test_alert_ordering", severity=AlertSeverity.WARNING, message="first", context={}
+        )
+        await guardrail_alert_repo.create_alert(
+            db_session, name="test_alert_ordering", severity=AlertSeverity.WARNING, message="second", context={}
+        )
+
+        recent = await guardrail_alert_repo.list_recent(db_session, limit=2)
+        matching = [a for a in recent if a.name == "test_alert_ordering"]
+        assert len(matching) == 2
+        assert matching[0].message == "second"
+        assert matching[1].message == "first"
+
+
+class TestDashboardRepo:
+    """
+    Real committed order/alert data from prior runs is visible to these
+    queries too (the db_session fixture's savepoint isolates only what
+    THIS test writes, not what's already committed in Postgres from
+    other test runs) -- so assertions compare deltas against a baseline
+    captured at the top of each test, never an exact absolute count.
+    """
+
+    async def test_count_orders_by_status_reflects_newly_created_orders(self, db_session):
+        baseline = await dashboard_repo.count_orders_by_status(db_session)
+
+        order1 = await order_repo.create_order(
+            db_session,
+            shopify_order_id="dashboard-repo-test-1",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="03001234567",
+            address_line="Test Address 1",
+            subtotal=Decimal("10.00"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_confirmed(db_session, order1)
+
+        order2 = await order_repo.create_order(
+            db_session,
+            shopify_order_id="dashboard-repo-test-2",
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="03001234568",
+            address_line="Test Address 2",
+            subtotal=Decimal("10.00"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        await order_repo.mark_confirmed(db_session, order2)
+        await rto_financial.apply_rto_to_order(db_session, order2, rto_penalty=Decimal("200"))
+
+        after = await dashboard_repo.count_orders_by_status(db_session)
+
+        assert after.get("confirmed", 0) - baseline.get("confirmed", 0) == 1
+        assert after.get("rto", 0) - baseline.get("rto", 0) == 1
+
+    async def test_count_recent_alerts_by_severity(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        baseline = await dashboard_repo.count_recent_alerts_by_severity(db_session, since=since)
+
+        await guardrail_alert_repo.create_alert(
+            db_session,
+            name="test_dashboard_alert",
+            severity=AlertSeverity.CRITICAL,
+            message="test",
+            context={},
+        )
+        await guardrail_alert_repo.create_alert(
+            db_session,
+            name="test_dashboard_alert",
+            severity=AlertSeverity.WARNING,
+            message="test",
+            context={},
+        )
+
+        after = await dashboard_repo.count_recent_alerts_by_severity(db_session, since=since)
+
+        assert after.get("critical", 0) - baseline.get("critical", 0) == 1
+        assert after.get("warning", 0) - baseline.get("warning", 0) == 1
+
+    async def test_count_recent_alerts_excludes_alerts_before_the_window(self, db_session):
+        future_since = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+        await guardrail_alert_repo.create_alert(
+            db_session,
+            name="test_dashboard_alert_excluded",
+            severity=AlertSeverity.CRITICAL,
+            message="test",
+            context={},
+        )
+
+        after = await dashboard_repo.count_recent_alerts_by_severity(db_session, since=future_since)
+        assert after == {}
