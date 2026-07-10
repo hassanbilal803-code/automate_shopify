@@ -4,7 +4,7 @@ Read this first in every session. Updated as work progresses — treat it
 as the single source of truth for what's done vs. blocked, not the chat
 history.
 
-## Built and tested (554 tests passing, `pytest -v`; Postgres-integration
+## Built and tested (555 tests passing, `pytest -v`; Postgres-integration
 ## tests self-skip without a live DB; dependency set confirmed free of
 ## known vulnerabilities as of the Day 29 audit below)
 
@@ -46,6 +46,7 @@ history.
 | Day 7 `[CRITICAL]` — a real bug in this session's *own* requeue-sweep fix, found by a deeper self-review pass | Prompted by an explicit request to re-scrutinize this session's own fixes (not just the original codebase) for correctness: `_run_pipeline` had (and always had) no guard checking a product was still `PENDING_ENRICHMENT` before running -- harmless before this session, since Shopify's own webhook idempotency (Day 7) meant `process_product_created.delay()` was only ever called once per product. But the requeue-stale-enrichment sweep this session added is the *first* code path that deliberately fires a second `.delay()` for a product still sitting unstarted -- if a worker backlog ever let the original enqueue and a later sweep-triggered re-enqueue both eventually run, a product could be enriched (and re-published) twice: real duplicate Claude spend, and a live Shopify listing silently overwritten with a second, possibly different, AI-generated title/price. Fixed with the same idempotency-guard shape already used elsewhere in this codebase (`_generate_waybill_async`'s `waybill_number is not None` check): `_run_pipeline` now returns early, logging a clean "skipping duplicate run", if the product's status isn't `PENDING_ENRICHMENT` when the task actually starts. Live-verified against the real running worker: enqueued `process_product_created` a second time for a real, already-`ACTIVE` product and confirmed it logged the skip message and succeeded with no Claude call attempted, instead of the pre-fix behavior (a doomed "ANTHROPIC_API_KEY not configured" retry loop) | `app/tasks/product_pipeline.py`, `tests/test_product_pipeline_task.py` |
 | Day 11/22 `[HIGH]` — the two *live* financial ceilings added this session weren't configurable, found by the same deeper self-review pass | The codebase's own established convention (e.g. `assert_within_spend_cap` reading `settings.claude_daily_spend_cap_usd` and passing it into the pure `should_halt_for_spend_cap`) is that a *live* orchestration layer sources its threshold from `Settings`, not a hardcoded default -- every other business threshold in this app follows this. This session's courier-fee and supplier-cost-change ceilings (both on already-live code paths, unlike the still-dormant RTO ceiling, which correctly keeps a plain default per the same convention applied to not-yet-wired guardrails) were the only ones that didn't: `courier_tasks.py` even hardcoded the clip value `1000` a second time, duplicating (not sourcing from) the guardrail's own default. Added `COURIER_FEE_MAX_PLAUSIBLE_PKR`/`SUPPLIER_COST_CHANGE_MAX_MULTIPLE` to `Settings` and `.env.example`, wired both task orchestration layers to read and pass them explicitly. Added tests using a deliberately *different* value than the guardrail's own default (300 vs. 1000; 2x vs. 5x) specifically because the original tests' fake-settings values happened to equal the hardcoded defaults, so they couldn't have caught a bug where `settings` was silently ignored -- these new tests would fail if that regressed | `app/core/config.py`, `.env.example`, `app/tasks/courier_tasks.py`, `app/tasks/inventory_sync_tasks.py`, `tests/test_courier_tasks.py`, `tests/test_inventory_sync_tasks.py` |
 | Day 18 `[CRITICAL]` — a second, distinct ad-copy review gap missed by this session's *own* earlier fix, found by continuing the deeper self-review pass | `AdCopyComplianceStatus.NEEDS_REVIEW`'s own docstring says "a human must write this one" -- a draft that exhausted rewrite attempts and still violates the keyword filter. This session's earlier ad-copy fix built real review-queue infrastructure (`list_pending_review`, a CLI) but scoped it only to the regulated-category gate (`requires_full_review`), leaving `NEEDS_REVIEW` drafts -- for *any* product, regulated or not -- with zero visibility anywhere, exactly as before that fix. Extended `list_pending_review` to surface both reasons; added `ad_copy_repo.rewrite_and_mark_reviewed` and a new `scripts/approve_ad_copy.py rewrite <id> "<headline>" "<body>"` action for a human to submit replacement copy, re-checked against the same `check_ad_copy_compliance` filter the automated rewrite loop uses -- a still-violating human submission is refused and not saved, not silently accepted. `approve` now explicitly refuses a `NEEDS_REVIEW` draft (approving compliance-violating text as-is would defeat the filter) and points to `rewrite` instead. Live-verified against a real non-regulated product's real `NEEDS_REVIEW` ad copy row: `list` correctly surfaced it (previously invisible), `approve` was correctly refused, a still-violating rewrite attempt was correctly refused and not saved, and a genuinely compliant rewrite was saved and cleared the queue -- confirmed in Postgres afterward. Test data cleaned up after | `app/repositories/ad_copy_repo.py`, `scripts/approve_ad_copy.py`, `tests/test_repositories.py`, `tests/test_approve_ad_copy_script.py` |
+| Day 13 `[CRITICAL]` — a genuine bug in this session's *own* WhatsApp idempotency fix: shared batch commit meant an earlier message's already-enqueued ack could survive a rolled-back transaction | The idempotency fix's own batch design was the bug: all messages in one webhook POST shared *one* session and *one* commit at the very end, but each message's Celery enqueue (`send_order_state_ack.delay`, possibly `generate_waybill_for_order.delay`) happened *inside* the per-message loop, before that shared commit. If message 2 in a batch failed, message 1's DB write (e.g. `mark_confirmed`) got rolled back with the whole transaction -- but message 1's ack had *already been enqueued for real*, meaning a customer could receive a "your order is confirmed" WhatsApp message while the order stayed `PENDING_CONFIRMATION`, and the exception handler released *every* claim in the batch, so Meta's retry would reprocess message 1 too and enqueue a *second*, duplicate ack. Confirmed by re-reading how the Shopify webhooks actually avoid this exact class of bug: they commit *before* enqueuing, and only ever handle one resource per delivery, so there's no shared-transaction risk across multiple units of work. Restructured to match: `_handle_inbound_message` now only does DB writes and returns what to enqueue instead of calling `.delay()` itself; each message gets its own claim + session + commit, and only *after* that commit succeeds does `_enqueue_reply_tasks` fire -- one independent, atomic unit of work per message, exactly like Shopify's per-resource pattern. A failure on message 2 now only rolls back and releases message 2's claim; message 1's already-committed, already-enqueued work is completely unaffected. Verified with a new regression test constructing a real two-message batch where the second message's `mark_confirmed` fails: message 1's ack enqueues exactly once and its idempotency claim stays claimed, while message 2's claim is released for a legitimate retry | `app/webhooks/whatsapp.py`, `tests/test_webhooks_whatsapp.py` |
 | Day 25 (pulled forward, [CRITICAL]) — failover drill + launch-volume stress test | Live chaos-tested against the real app: Postgres outage, Redis outage, and a Celery worker SIGKILLed mid-task, each confirmed to degrade safely and recover cleanly. Found and fixed three real bugs in the process (see below) — a webhook idempotency-claim leak, an unhandled retry-exhaustion exception, and a lost-update race on a failure counter. Also extended the Day 16 stress suite to the roadmap's actual target volume: 50 simultaneous international + 50 domestic orders in one interleaved wave, all correctly accepted, market-tagged, and risk-clear | `app/core/idempotency.py`, `app/services/fraud_window.py`, `app/webhooks/shopify.py`, `app/integrations/shopify_admin.py`, `app/integrations/supplier_client.py`, `app/repositories/product_repo.py`, `app/core/celery_app.py`, `tests/test_stress_domestic_gateway.py::TestFullVolumeConcurrentLaunch` |
 | Day 28 [HARDENING] — disaster recovery runbook, rehearsed not just written | Documents the Day 25 drill as an actual runbook: what each failure mode looks like from the outside, what recovers automatically vs. needs a human, the three bugs found and fixed, residual risks (Shopify's finite webhook retry window, no order-reconciliation job), and exact commands to re-rehearse the drill | `RUNBOOK.md` |
 | Day 29 [HARDENING] — security review | Dependency audit via `pip-audit` found 9 known CVEs (all in transitive `starlette` via a stale `fastapi` pin, plus one in `pytest`) — fixed by upgrading `fastapi` 0.115.6→0.139.0 (pulls patched `starlette` 1.3.1) and `pytest`/`pytest-asyncio` to 9.0.3/1.4.0, re-audited clean, full suite + a live webhook request re-verified against the new pins. Confirmed the CLAUDE.md "no card data touches our servers" claim holds (no Stripe/PayPal client code exists yet, no payment fields on any model, no webhook handler logs a raw request body). RBAC review: exactly 5 HTTP routes exist total (`/health` plus 4 webhook routes), every one either safe-to-be-public or HMAC-signature-verified against Shopify/Meta — zero admin-facing surfaces exist, consistent with Day 24's deliberate choice to keep RTO-marking out of HTTP | `requirements.txt` |
@@ -357,7 +358,7 @@ whatever the mocks didn't catch.
 ## Next buildable step (no external input needed)
 
 A note on this section's own track record: earlier revisions declared
-"every credential-free item is now built" and were wrong *eighteen*
+"every credential-free item is now built" and were wrong *nineteen*
 times since -- P0.4's order-PII retention/DSR fulfillment, Day 6's
 backup/restore procedure, Day 8's review-sampling gate, Day 13's
 WhatsApp session-window gate, Day 6/26's structured-logging + Sentry
@@ -371,12 +372,14 @@ change ceiling, and -- found not in the original codebase but in this
 session's *own* fixes, by an explicit deeper self-review request --
 Day 7's requeue-sweep having no duplicate-processing guard, Day 11/22's
 two live ceilings not actually being configurable despite looking like
-they were, and Day 18's *own* review-queue fix missing the separate
-`NEEDS_REVIEW` (keyword-filter-exhausted) case entirely (see the Built
-table rows above for all of these) were all found *after* that claim
-was made. Seven different audit methods have each independently turned
-up real gaps, and are now the standing toolkit for this section rather
-than a one-time pass:
+they were, Day 18's *own* review-queue fix missing the separate
+`NEEDS_REVIEW` (keyword-filter-exhausted) case entirely, and Day 13's
+*own* idempotency fix sharing one batch commit across messages while
+enqueuing per-message inside the loop (see the Built table rows above
+for all of these) were all found *after* that claim was made. Seven
+different audit methods have each independently turned up real gaps,
+and are now the standing toolkit for this section rather than a
+one-time pass:
   1. Grep for a model/service's own docstring admitting something isn't
      built yet ("not yet built", "not wired", "no caller") rather than
      trusting a summary table that it is -- found the HITL queue gap.
@@ -423,8 +426,8 @@ than a one-time pass:
      finding of the entire session.
   7. Turn the same scrutiny on this session's *own* prior fixes, not
      just the original codebase -- explicitly requested, and the most
-     productive single pass yet, catching three distinct real issues in
-     a row. Re-reading the requeue-sweep fix found it had introduced a
+     productive single pass yet, catching four distinct real issues in a
+     row. Re-reading the requeue-sweep fix found it had introduced a
      genuine duplicate-processing bug (no guard against reprocessing a
      product no longer `PENDING_ENRICHMENT`, safe only because nothing
      had ever needed a second `.delay()` for the same product_id before
@@ -439,12 +442,19 @@ than a one-time pass:
      reasons `AdCopyComplianceStatus` documents an ad copy draft needing
      a human -- the regulated-category gate, missing the separate
      `NEEDS_REVIEW` case entirely, even though that fix's whole premise
-     was "give this kind of thing visibility". A fix earning its own
-     line in this table is not the same as a fix being correct, or even
-     complete -- re-auditing new work with the same skepticism as old
-     work, including re-checking a fix's own stated scope against what
-     it actually covers, is now part of the standing toolkit too, not a
-     one-time request.
+     was "give this kind of thing visibility". Continuing further onto
+     the WhatsApp idempotency fix itself found its batch design was the
+     bug: one shared commit across a whole message batch, with each
+     message's real Celery enqueue happening *inside* the loop before
+     that commit -- comparing it side-by-side against how the Shopify
+     webhooks actually avoid this (commit *before* enqueue, one resource
+     per delivery) is what surfaced it. A fix earning its own line in
+     this table is not the same as a fix being correct, or even complete
+     -- re-auditing new work with the same skepticism as old work,
+     including re-checking a fix's own stated scope against what it
+     actually covers and comparing its design against this codebase's
+     own proven patterns for the same problem, is now part of the
+     standing toolkit too, not a one-time request.
 Still: treat "nothing is left" as a claim to re-verify next time too,
 not a conclusion to trust by default.
 
