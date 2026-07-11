@@ -85,6 +85,14 @@ class Settings(BaseSettings):
     # rather than being auto-acted on. Configurable so ops can tighten it
     # without a deploy if the keyword classifier proves too permissive.
     whatsapp_hitl_confidence_threshold: float = Field(default=0.85, alias="WHATSAPP_HITL_CONFIDENCE_THRESHOLD")
+    # Module 7 extension (AI conversation responder): explicit opt-in,
+    # default off. Distinct from ANTHROPIC_API_KEY already being
+    # configured for enrichment/ad-copy: those are internal content
+    # generation, this is Claude replying directly to a real customer in
+    # a live conversation -- a bigger behavioral commitment that
+    # shouldn't turn on just because a key happens to be set for
+    # something else.
+    whatsapp_ai_conversation_enabled: bool = Field(default=False, alias="WHATSAPP_AI_CONVERSATION_ENABLED")
     # Day 14 [HIGH] / P0.4: chat transcripts get a real deletion timer,
     # not just a published retention policy.
     whatsapp_transcript_retention_days: int = Field(default=30, alias="WHATSAPP_TRANSCRIPT_RETENTION_DAYS")
@@ -236,10 +244,57 @@ class Settings(BaseSettings):
     cjdropshipping_api_key: Optional[str] = Field(default=None, alias="CJDROPSHIPPING_API_KEY")
     aliexpress_api_base_url: Optional[str] = Field(default=None, alias="ALIEXPRESS_API_BASE_URL")
     aliexpress_api_key: Optional[str] = Field(default=None, alias="ALIEXPRESS_API_KEY")
+    # Temu -- same "no verified account yet" placeholder situation, and
+    # the least publicly certain API shape of any provider here (see
+    # TemuClient's own docstring in app.integrations.trend_providers).
+    temu_api_base_url: Optional[str] = Field(default=None, alias="TEMU_API_BASE_URL")
+    temu_api_key: Optional[str] = Field(default=None, alias="TEMU_API_KEY")
+    # Etsy Open API v3 -- real, public API shape (auth header is
+    # `x-api-key`, not `Authorization: Bearer`), unverified field names
+    # pending a live keystring. `etsy_api_key` is Etsy's "keystring".
+    etsy_api_base_url: Optional[str] = Field(default=None, alias="ETSY_API_BASE_URL")
+    etsy_api_key: Optional[str] = Field(default=None, alias="ETSY_API_KEY")
+    # Amazon Product Advertising API 5.0 -- real AWS SigV4-signed request,
+    # needs an Amazon Associates account (access/secret key pair) plus a
+    # partner/associate tag, not a single bearer token.
+    amazon_paapi_access_key: Optional[str] = Field(default=None, alias="AMAZON_PAAPI_ACCESS_KEY")
+    amazon_paapi_secret_key: Optional[str] = Field(default=None, alias="AMAZON_PAAPI_SECRET_KEY")
+    amazon_paapi_partner_tag: Optional[str] = Field(default=None, alias="AMAZON_PAAPI_PARTNER_TAG")
+    amazon_paapi_region: str = Field(default="us-east-1", alias="AMAZON_PAAPI_REGION")
+    amazon_paapi_host: str = Field(default="webservices.amazon.com", alias="AMAZON_PAAPI_HOST")
+    # Alibaba.com (ICBU) + 1688.com -- real Alibaba Group "TOP" protocol
+    # signing (see _TopProtocolClient), each needs its own app_key/secret
+    # from its own open-platform business verification even though the
+    # wire protocol is identical between the two properties.
+    alibaba_api_base_url: Optional[str] = Field(default=None, alias="ALIBABA_API_BASE_URL")
+    alibaba_app_key: Optional[str] = Field(default=None, alias="ALIBABA_APP_KEY")
+    alibaba_app_secret: Optional[str] = Field(default=None, alias="ALIBABA_APP_SECRET")
+    a1688_api_base_url: Optional[str] = Field(default=None, alias="A1688_API_BASE_URL")
+    a1688_app_key: Optional[str] = Field(default=None, alias="A1688_APP_KEY")
+    a1688_app_secret: Optional[str] = Field(default=None, alias="A1688_APP_SECRET")
+    # TikTok Shop Partner/Open API -- real HMAC-SHA256-signed request,
+    # needs a connected shop's access_token in addition to the
+    # app_key/app_secret pair (distinct from TIKTOK_APP_ID/SECRET above,
+    # which are for the Marketing/ads API, a different product).
+    tiktok_shop_api_base_url: Optional[str] = Field(default=None, alias="TIKTOK_SHOP_API_BASE_URL")
+    tiktok_shop_app_key: Optional[str] = Field(default=None, alias="TIKTOK_SHOP_APP_KEY")
+    tiktok_shop_app_secret: Optional[str] = Field(default=None, alias="TIKTOK_SHOP_APP_SECRET")
+    tiktok_shop_access_token: Optional[str] = Field(default=None, alias="TIKTOK_SHOP_ACCESS_TOKEN")
     # A discovered candidate below this score is never turned into a
     # Product row -- see app.services.product_discovery.score_candidate.
     product_discovery_min_score: float = Field(default=60.0, alias="PRODUCT_DISCOVERY_MIN_SCORE")
-    product_discovery_poll_interval_hours: int = Field(default=12, alias="PRODUCT_DISCOVERY_POLL_INTERVAL_HOURS")
+    # User's explicit workflow ask: scan every 30-60 minutes, not a
+    # once-or-twice-a-day sweep -- 45 is the midpoint of that range.
+    product_discovery_poll_interval_minutes: int = Field(default=45, alias="PRODUCT_DISCOVERY_POLL_INTERVAL_MINUTES")
+    # "These N products are worth selling" -- a single discovery run
+    # scores/accepts candidates from every provider, then keeps only the
+    # top-scoring N (default 20, matching the user's own workflow
+    # example) rather than creating a Product row for every single
+    # candidate that merely clears product_discovery_min_score. See
+    # app.services.product_discovery.rank_and_cap.
+    product_discovery_max_new_products_per_run: int = Field(
+        default=20, alias="PRODUCT_DISCOVERY_MAX_NEW_PRODUCTS_PER_RUN"
+    )
     # First-pass automated rejection thresholds -- see
     # app.services.product_discovery.is_rejected.
     product_discovery_min_supplier_rating: float = Field(
@@ -247,12 +302,65 @@ class Settings(BaseSettings):
     )
     product_discovery_max_shipping_days: int = Field(default=45, alias="PRODUCT_DISCOVERY_MAX_SHIPPING_DAYS")
     # Google Trends needs no API credentials to construct (unlike every
-    # other provider), so it would otherwise run automatically the
-    # moment this task is scheduled -- an explicit opt-in, defaulting
-    # off, so a real outbound call to Google never fires just because
-    # the code exists, matching this app's "every external call is
-    # deliberately configured" convention.
-    product_discovery_enable_google_trends: bool = Field(default=False, alias="PRODUCT_DISCOVERY_ENABLE_GOOGLE_TRENDS")
+    # other provider) and is a free public-data endpoint -- defaults to
+    # ON so the discovery task actually finds something without any
+    # extra configuration, per the user's explicit ask that discovery
+    # "automatically search the internet" out of the box. Still a real
+    # outbound call, so it stays an explicit, named setting (not just
+    # "always on with no way to turn off") rather than unconditional.
+    product_discovery_enable_google_trends: bool = Field(default=True, alias="PRODUCT_DISCOVERY_ENABLE_GOOGLE_TRENDS")
+    # Module 1 extension (real internet search for trending products):
+    # has Claude search the open web (via the real web_search server
+    # tool) for currently trending/viral products, then extracts a
+    # structured candidate list. Unlike Google Trends, this is a real
+    # billed Claude API call -- protected by the same shared daily spend
+    # cap every other AI feature draws from (app.ai.spend_tracker), and
+    # only participates when ANTHROPIC_API_KEY is actually configured.
+    # Defaults ON for the same "automatically search the internet"
+    # reason as Google Trends above.
+    product_discovery_enable_web_search: bool = Field(default=True, alias="PRODUCT_DISCOVERY_ENABLE_WEB_SEARCH")
+    # How many searches Claude may run in one WebTrendSearchProvider.discover()
+    # call -- a cost lever independent of (and in addition to) the shared
+    # daily spend cap, same "explicit, testable ceiling" convention as
+    # every other financial threshold in this app.
+    product_discovery_web_search_max_uses: int = Field(default=5, alias="PRODUCT_DISCOVERY_WEB_SEARCH_MAX_USES")
+    # 1688.com (Alibaba Group's domestic Chinese B2B marketplace) prices
+    # in CNY, but every existing pricing formula in this app
+    # (calculate_international_price/calculate_domestic_price) treats
+    # `raw_cost` as a plain USD number -- silently passing a CNY price
+    # through unconverted would list products at roughly 7x their
+    # intended price. Same "recheck local pricing multipliers monthly
+    # against actual USD/PKR supplier rates" operational convention
+    # CLAUDE.md's own FX Exposure rule already establishes for the
+    # Pakistan pricing formula, applied here to a second currency pair --
+    # a periodically-rechecked manual rate, not a live FX API call
+    # (which would be new infrastructure this app doesn't have and
+    # doesn't need for a monthly-precision conversion).
+    cny_to_usd_rate: float = Field(default=0.14, alias="CNY_TO_USD_RATE")
+
+    # Module 6 extension (supplier order automation): how often
+    # sync_supplier_tracking_numbers polls CJdropshipping for
+    # placed-but-untracked orders -- see app.tasks.supplier_order_tasks.
+    supplier_order_tracking_sync_interval_hours: int = Field(
+        default=6, alias="SUPPLIER_ORDER_TRACKING_SYNC_INTERVAL_HOURS"
+    )
+
+    # Module 1 extension (post-publish lifecycle review, "Bad products?
+    # -> Remove product" from the user's own pasted workflow): a
+    # discovery-sourced product that's been live at least this many days
+    # is judged on real sales, not guessed at -- see
+    # app.services.product_lifecycle.is_underperforming. A brand-new
+    # listing legitimately hasn't had traffic yet; 14 days is a
+    # deliberately generous window before calling a pick a failure.
+    product_lifecycle_review_after_days: int = Field(default=14, alias="PRODUCT_LIFECYCLE_REVIEW_AFTER_DAYS")
+    # Fewer than this many real orders after the review window above
+    # means the AI's demand/trend signal didn't pan out in reality --
+    # default 1 (zero real sales in 2+ weeks is a clean "this didn't
+    # work" signal, not a borderline judgment call).
+    product_lifecycle_min_orders_required: int = Field(default=1, alias="PRODUCT_LIFECYCLE_MIN_ORDERS_REQUIRED")
+    product_lifecycle_review_poll_interval_hours: int = Field(
+        default=24, alias="PRODUCT_LIFECYCLE_REVIEW_POLL_INTERVAL_HOURS"
+    )
 
     # --- Celery / Day 25 failover drill ---
     # Redis-as-broker has no way to detect a consumer (worker) dying

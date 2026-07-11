@@ -124,6 +124,11 @@ class _FakeOrder:
         self.customer_phone = "+923001234567"
 
 
+class _FakeMessageLog:
+    def __init__(self, id):
+        self.id = id
+
+
 @pytest.fixture
 def _wire_fakes(monkeypatch):
     """
@@ -134,6 +139,7 @@ def _wire_fakes(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/test")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
 
+    import app.tasks.conversation_tasks as conversation_tasks_module
     import app.tasks.courier_tasks as courier_tasks_module
     import app.tasks.supplier_order_tasks as supplier_order_tasks_module
     import app.tasks.whatsapp_tasks as whatsapp_tasks_module
@@ -143,6 +149,9 @@ def _wire_fakes(monkeypatch):
     monkeypatch.setattr(whatsapp_tasks_module.send_order_state_ack, "delay", lambda *a, **kw: None)
     monkeypatch.setattr(courier_tasks_module.generate_waybill_for_order, "delay", lambda *a, **kw: None)
     monkeypatch.setattr(supplier_order_tasks_module.place_supplier_orders_for_order, "delay", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        conversation_tasks_module.generate_conversation_reply_task, "delay", lambda *a, **kw: None
+    )
 
     calls = {"mark_confirmed": False, "mark_cancelled": False, "logged": [], "last_message_at_updated": False}
 
@@ -157,6 +166,7 @@ def _wire_fakes(monkeypatch):
 
     async def fake_log_message(session, **kwargs):
         calls["logged"].append(kwargs)
+        return _FakeMessageLog(id=len(calls["logged"]))
 
     monkeypatch.setattr(whatsapp_module.order_repo, "update_last_customer_message_at", fake_update_last_message)
     monkeypatch.setattr(whatsapp_module.order_repo, "mark_confirmed", fake_mark_confirmed)
@@ -355,6 +365,51 @@ def test_low_confidence_free_text_routes_to_human(client, monkeypatch, _wire_fak
     assert _wire_fakes["mark_confirmed"] is False
     assert _wire_fakes["mark_cancelled"] is False
     assert _wire_fakes["logged"][0]["routed_to_human"] is True
+
+
+def test_low_confidence_free_text_enqueues_ai_conversation_reply(client, monkeypatch, _wire_fakes):
+    """Module 7 extension: a route-to-human free-text message gets one shot at an AI reply before waiting on a human."""
+    import app.tasks.conversation_tasks as conversation_tasks_module
+
+    conversation_calls = []
+    monkeypatch.setattr(
+        conversation_tasks_module.generate_conversation_reply_task,
+        "delay",
+        lambda *a, **kw: conversation_calls.append(a),
+    )
+
+    order = _FakeOrder()
+    _wire_matched_order(monkeypatch, order)
+
+    body = _text_message_payload("923001234567", "when will my order arrive?")
+    response = client.post("/webhook/whatsapp", content=body, headers={"X-Hub-Signature-256": _sign(body)})
+
+    assert response.status_code == 200
+    assert len(conversation_calls) == 1
+    enqueued_order_id, enqueued_log_id, enqueued_text = conversation_calls[0]
+    assert enqueued_order_id == order.id
+    assert enqueued_text == "when will my order arrive?"
+
+
+def test_unrecognized_button_id_does_not_enqueue_ai_conversation_reply(client, monkeypatch, _wire_fakes):
+    """An unrecognized button id has no natural-language question to answer -- skips straight to the human queue."""
+    import app.tasks.conversation_tasks as conversation_tasks_module
+
+    conversation_calls = []
+    monkeypatch.setattr(
+        conversation_tasks_module.generate_conversation_reply_task,
+        "delay",
+        lambda *a, **kw: conversation_calls.append(a),
+    )
+
+    order = _FakeOrder()
+    _wire_matched_order(monkeypatch, order)
+
+    body = _button_reply_payload("923001234567", "some_other_button")
+    response = client.post("/webhook/whatsapp", content=body, headers={"X-Hub-Signature-256": _sign(body)})
+
+    assert response.status_code == 200
+    assert conversation_calls == []
 
 
 def test_clear_confirm_free_text_confirms_order(client, monkeypatch, _wire_fakes):

@@ -123,6 +123,50 @@ def score_candidate(candidate: DiscoveredProductCandidate, *, weights: ScoringWe
     return (weighted_sum / total_weight).quantize(Decimal("0.01"))
 
 
+def _normalize_title_for_dedup(title: str) -> str:
+    return " ".join(title.strip().lower().split())
+
+
+@dataclass(frozen=True)
+class ScoredCandidate:
+    provider_name: str
+    candidate: DiscoveredProductCandidate
+    score: Decimal
+
+
+def select_cheapest_across_providers(scored: list[ScoredCandidate]) -> list[ScoredCandidate]:
+    """
+    The same physical product commonly turns up under more than one
+    supplier in a single discovery run (e.g. the same gadget listed on
+    both CJdropshipping and AliExpress) -- no provider shares a common
+    cross-platform product ID to match on, so this matches on normalized
+    (lowercased, whitespace-collapsed) title and keeps only the
+    cheapest-sourced candidate per match. A real, working first pass
+    (an exact normalized-title match is a genuine signal the two
+    listings are the same item), not an exhaustive one -- fuzzy/semantic
+    title matching or a real GTIN/barcode lookup would catch more
+    duplicates but is a further-out capability, not something to fake
+    here. Ties (identical price) keep whichever was seen first.
+    """
+    best_by_title: dict[str, ScoredCandidate] = {}
+    for item in scored:
+        key = _normalize_title_for_dedup(item.candidate.title)
+        existing = best_by_title.get(key)
+        if existing is None or item.candidate.raw_cost < existing.candidate.raw_cost:
+            best_by_title[key] = item
+    return list(best_by_title.values())
+
+
+def rank_and_cap(scored: list[ScoredCandidate], *, max_count: int) -> list[ScoredCandidate]:
+    """
+    "These N products are worth selling": keeps only the top `max_count`
+    candidates by score out of everything that already passed
+    is_rejected/score_candidate's threshold in this run, instead of
+    turning every single passing candidate into a live Product row.
+    """
+    return sorted(scored, key=lambda item: item.score, reverse=True)[:max_count]
+
+
 def is_rejected(
     candidate: DiscoveredProductCandidate,
     *,

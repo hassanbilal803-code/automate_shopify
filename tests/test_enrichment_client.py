@@ -84,6 +84,18 @@ def _product(**overrides) -> Product:
     return Product(**defaults)
 
 
+def _creative_fields() -> dict:
+    return dict(
+        meta_title="Fast Wireless Charging Pad - Buy Now",
+        meta_description="Charge your phone fast with our compact, universally compatible wireless charging pad.",
+        image_alt_texts=["Wireless charging pad on a desk"],
+        faqs=[
+            {"question": "Is this compatible with my phone?", "answer": "Yes, it works with all Qi-enabled phones."},
+            {"question": "How fast does it charge?", "answer": "Up to 15W fast charging on supported devices."},
+        ],
+    )
+
+
 def _response(draft: ClaudeEnrichmentDraft, *, stop_reason="end_turn", stop_details=None):
     return SimpleNamespace(
         parsed_output=draft,
@@ -99,6 +111,7 @@ async def test_happy_path_returns_enriched_listing(monkeypatch):
         title="Fast Wireless Charging Pad 15W",
         bullet_points=["Charges in under 2 hours", "Universal Qi compatibility", "Compact travel design"],
         seo_search_terms=["wireless charger", "qi charger", "fast charging pad"],
+        **_creative_fields(),
     )
     fake_client = _FakeAsyncAnthropic(response=_response(draft))
     monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", lambda **kw: fake_client)
@@ -120,6 +133,7 @@ async def test_refusal_raises_enrichment_refused(monkeypatch):
         title="placeholder title text",
         bullet_points=["a bullet", "another bullet", "third bullet"],
         seo_search_terms=["term one", "term two", "term three"],
+        **_creative_fields(),
     )
     fake_client = _FakeAsyncAnthropic(
         response=_response(draft, stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"))
@@ -137,6 +151,7 @@ async def test_duplicate_bullets_fail_revalidation(monkeypatch):
         title="Fast Wireless Charging Pad 15W",
         bullet_points=["same bullet text", "same bullet text", "third bullet text"],
         seo_search_terms=["term one", "term two", "term three"],
+        **_creative_fields(),
     )
     fake_client = _FakeAsyncAnthropic(response=_response(draft))
     monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", lambda **kw: fake_client)

@@ -4,12 +4,28 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order_line_item import OrderLineItem
 from app.models.product import Product
 from app.webhooks.shopify_mapping import ParsedLineItem
+
+
+async def count_orders_for_product(session: AsyncSession, shopify_product_id: str) -> int:
+    """
+    Module 1 extension (post-publish lifecycle review): how many real
+    orders this product has ever appeared in. Counts every distinct
+    order_id regardless of the order's current status/risk_tag -- a
+    placed order is a real demand signal for the product even if it
+    later gets RTO'd, refunded, or held for fraud review; this is a
+    demand check (did anyone want this?), not a revenue check.
+    """
+    stmt = select(func.count(func.distinct(OrderLineItem.order_id))).where(
+        OrderLineItem.source_product_id == shopify_product_id
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
 
 
 async def _get_costs_by_source_product_id(

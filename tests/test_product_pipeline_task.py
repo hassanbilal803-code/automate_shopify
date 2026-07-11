@@ -52,6 +52,13 @@ def _listing(**overrides) -> EnrichedListing:
         title="Fast Wireless Charging Pad",
         bullet_points=["Fast charging", "Compact design", "Wide compatibility"],
         seo_search_terms=["wireless charger", "qi charger", "fast pad"],
+        meta_title="Fast Wireless Charging Pad - Buy Now",
+        meta_description="Charge your phone fast with our compact, wide-compatibility wireless charging pad. Free shipping.",
+        image_alt_texts=["Wireless charging pad on a desk"],
+        faqs=[
+            {"question": "Is this compatible with my phone?", "answer": "Yes, it works with all Qi-enabled phones."},
+            {"question": "How fast does it charge?", "answer": "Up to 15W fast charging on supported devices."},
+        ],
     )
     defaults.update(overrides)
     return EnrichedListing(**defaults)

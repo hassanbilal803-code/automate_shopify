@@ -518,7 +518,10 @@ async def test_create_product_happy_path_uses_variant_from_create_response(monke
 
     create_variables = json.loads(calls[0])["variables"]
     assert create_variables["input"]["title"] == "Wireless Charging Pad"
-    assert create_variables["input"]["images"] == [{"src": "https://cdn.example.com/a.jpg"}]
+    # `ProductInput` has no `images` field on this API version (confirmed
+    # via live schema introspection) -- image_urls is accepted but never
+    # sent, even when supplied, rather than emitting an invalid field.
+    assert "images" not in create_variables["input"]
 
 
 @pytest.mark.asyncio
@@ -755,3 +758,158 @@ async def test_add_fulfillment_tracking_user_errors_raises(monkeypatch):
         await _publisher().add_fulfillment_tracking(
             shopify_order_id="900123", tracking_number="TRACK123", tracking_carrier=None
         )
+
+
+
+# --- Module 4 (AI creative -- content extension) -----------------------
+#
+# Image/alt-text attachment (image_urls/image_alt_texts on create_product,
+# image_alt_texts on publish_product) is currently a documented no-op --
+# confirmed via live schema introspection against a real dev store
+# (2026-07-13) that neither `ProductInput` nor `Product` has an `images`
+# field at all on this pinned API version (Shopify moved product media
+# to a separate `media`/`Media` model). These tests assert the honest
+# behavior: the core product still gets created/updated correctly, and
+# no request is ever sent for the broken `images` field.
+
+
+@pytest.mark.asyncio
+async def test_create_product_sets_seo_and_body_html_ignores_images(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productCreate": {
+                            "product": {
+                                "id": "gid://shopify/Product/555",
+                                "variants": {"nodes": [{"id": "gid://shopify/ProductVariant/777"}]},
+                            },
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"data": {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}},
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().create_product(
+        title="Wireless Charging Pad",
+        bullet_points=["Fast charging"],
+        seo_search_terms=["wireless charger"],
+        listed_price=Decimal("19.99"),
+        image_urls=["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+        meta_title="Wireless Charging Pad - Fast & Compact",
+        meta_description="A fast, compact wireless charging pad for all Qi-enabled phones.",
+        image_alt_texts=["Front view of charging pad"],
+        faqs=[{"question": "Is it fast?", "answer": "Yes, 15W fast charging."}],
+    )
+
+    create_variables = calls[0]["variables"]
+    assert create_variables["input"]["seo"] == {
+        "title": "Wireless Charging Pad - Fast & Compact",
+        "description": "A fast, compact wireless charging pad for all Qi-enabled phones.",
+    }
+    assert "images" not in create_variables["input"]
+    assert "Frequently Asked Questions" in create_variables["input"]["descriptionHtml"]
+    assert "Is it fast?" in create_variables["input"]["descriptionHtml"]
+
+
+@pytest.mark.asyncio
+async def test_create_product_without_meta_or_faqs_omits_seo_and_faq_section(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productCreate": {
+                            "product": {
+                                "id": "gid://shopify/Product/1",
+                                "variants": {"nodes": [{"id": "gid://shopify/ProductVariant/1"}]},
+                            },
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200, json={"data": {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}}
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().create_product(
+        title="Plain Widget", bullet_points=["a"], seo_search_terms=["x"], listed_price=Decimal("9.99")
+    )
+
+    create_variables = calls[0]["variables"]
+    assert "seo" not in create_variables["input"]
+    assert "Frequently Asked Questions" not in create_variables["input"]["descriptionHtml"]
+
+
+@pytest.mark.asyncio
+async def test_publish_product_sets_seo_and_never_queries_images(monkeypatch):
+    import json
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        calls.append(body)
+        if "productUpdate" in body["query"] and "input" in body["variables"] and "seo" in body["variables"]["input"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "productUpdate": {
+                            "product": {"id": "gid://shopify/Product/123", "status": "ACTIVE"},
+                            "userErrors": [],
+                        }
+                    }
+                },
+            )
+        if "productDefaultVariant" in body["query"]:
+            return httpx.Response(
+                200,
+                json={"data": {"product": {"variants": {"nodes": [{"id": "gid://shopify/ProductVariant/1"}]}}}},
+            )
+        assert "productVariantsBulkUpdate" in body["query"]
+        return httpx.Response(
+            200, json={"data": {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}}
+        )
+
+    _install_transport(monkeypatch, handler)
+    await _publisher().publish_product(
+        shopify_product_id="123",
+        title="Widget",
+        bullet_points=["a", "b"],
+        seo_search_terms=["x"],
+        listed_price=Decimal("19.99"),
+        meta_title="Widget - Great Value",
+        meta_description="A great widget for everyday use, built to last.",
+        image_alt_texts=["Widget front view"],
+        faqs=[{"question": "Is it durable?", "answer": "Yes, built to last."}],
+    )
+
+    assert len(calls) == 3  # productUpdate, productDefaultVariant, productVariantsBulkUpdate -- never productImages/altText
+    assert not any("productImages" in c["query"] or "productUpdateImageAltText" in c["query"] for c in calls)
+
+    update_call = next(c for c in calls if "productUpdate(" in c["query"] and "seo" in c["variables"]["input"])
+    assert update_call["variables"]["input"]["seo"]["title"] == "Widget - Great Value"
+    assert "Frequently Asked Questions" in update_call["variables"]["input"]["descriptionHtml"]

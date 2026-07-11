@@ -27,7 +27,7 @@ from redis.asyncio import Redis
 from app.ai.spend_tracker import assert_within_spend_cap, estimate_cost_usd, record_spend
 from app.core.config import Settings
 from app.models.product import Product
-from app.schemas.enrichment import EnrichedListing, MarketLocale, requires_full_review
+from app.schemas.enrichment import EnrichedListing, FaqItem, MarketLocale, requires_full_review
 
 logger = logging.getLogger("ai.enrichment")
 
@@ -68,6 +68,12 @@ class ClaudeEnrichmentDraft(BaseModel):
     title: str = Field(min_length=10, max_length=255)
     bullet_points: list[str] = Field(min_length=3, max_length=6)
     seo_search_terms: list[str] = Field(min_length=3, max_length=15)
+    # Module 4 (AI creative -- content extension): see EnrichedListing's
+    # docstring comment for why these are required, not optional.
+    meta_title: str = Field(min_length=10, max_length=70)
+    meta_description: str = Field(min_length=50, max_length=160)
+    image_alt_texts: list[str] = Field(min_length=1, max_length=10)
+    faqs: list[FaqItem] = Field(min_length=2, max_length=6)
 
 
 def _build_user_prompt(product: Product) -> str:
@@ -76,12 +82,18 @@ def _build_user_prompt(product: Product) -> str:
         if product.market == MarketLocale.PAKISTAN_DOMESTIC
         else "Target market: international (clean English)."
     )
+    image_count = max(len(product.raw_image_urls), 1)
     return (
         f"{locale_instruction}\n"
         f"Category: {product.category.value}\n"
         f"Supplier raw title: {product.raw_title}\n"
-        f"Supplier raw description: {product.raw_description or '(none provided)'}\n\n"
-        "Write a new title, 3-6 bullet points, and 3-15 SEO search terms for this listing."
+        f"Supplier raw description: {product.raw_description or '(none provided)'}\n"
+        f"Number of product images: {image_count}\n\n"
+        "Write a new title, 3-6 bullet points, 3-15 SEO search terms, an SEO "
+        "meta_title (max 70 chars), an SEO meta_description (max 160 chars), "
+        f"exactly {image_count} descriptive image_alt_texts (one per image, "
+        "in image order), and 2-6 FAQs (question + answer) a real customer "
+        "would plausibly ask about this product, for this listing."
     )
 
 
@@ -134,6 +146,10 @@ async def enrich_product(
             title=draft.title,
             bullet_points=draft.bullet_points,
             seo_search_terms=draft.seo_search_terms,
+            meta_title=draft.meta_title,
+            meta_description=draft.meta_description,
+            image_alt_texts=draft.image_alt_texts,
+            faqs=draft.faqs,
         )
     except ValidationError as exc:
         raise EnrichmentValidationError(str(exc)) from exc

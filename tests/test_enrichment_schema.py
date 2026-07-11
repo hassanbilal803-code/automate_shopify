@@ -17,6 +17,13 @@ def _valid_payload(**overrides):
         title="Premium Non-Stick Cooking Pan Set",
         bullet_points=["Even heat distribution", "Dishwasher safe", "Durable non-stick coating"],
         seo_search_terms=["cooking pan", "non stick pan", "kitchen set"],
+        meta_title="Premium Non-Stick Cooking Pan Set",
+        meta_description="Even heat distribution, dishwasher safe, durable non-stick coating for everyday cooking.",
+        image_alt_texts=["Non-stick cooking pan set on a stovetop"],
+        faqs=[
+            {"question": "Is this dishwasher safe?", "answer": "Yes, fully dishwasher safe."},
+            {"question": "What sizes are included?", "answer": "A set of three pans in common sizes."},
+        ],
     )
     payload.update(overrides)
     return payload

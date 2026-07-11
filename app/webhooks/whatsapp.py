@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import redis.exceptions
@@ -93,7 +94,19 @@ def _classify(message: InboundMessage) -> ClassificationResult:
     return classify_free_text_reply(message.text or "")
 
 
-async def _handle_inbound_message(session, message: InboundMessage, *, settings) -> tuple[int, str] | None:
+@dataclass(frozen=True)
+class _HandledMessage:
+    order_id: int
+    action: str
+    # Module 7 extension (AI conversation responder): set only when
+    # `action` is ROUTE_TO_HUMAN and the inbound message was free text
+    # (not an unrecognized button) -- gives the caller what it needs to
+    # attempt an AI reply before waiting on the existing human queue.
+    conversation_message_log_id: int | None = None
+    conversation_inbound_text: str | None = None
+
+
+async def _handle_inbound_message(session, message: InboundMessage, *, settings) -> _HandledMessage | None:
     """
     All DB writes for one message, nothing else -- deliberately returns
     what to enqueue instead of calling `.delay()` itself, so the caller
@@ -131,7 +144,7 @@ async def _handle_inbound_message(session, message: InboundMessage, *, settings)
         confidence_threshold=settings.whatsapp_hitl_confidence_threshold,
     )
 
-    await whatsapp_repo.log_message(
+    inbound_log = await whatsapp_repo.log_message(
         session,
         order_id=order.id,
         phone=message.phone,
@@ -145,13 +158,28 @@ async def _handle_inbound_message(session, message: InboundMessage, *, settings)
         await order_repo.mark_confirmed(session, order)
     elif action == ReplyAction.CANCEL_ORDER:
         await order_repo.mark_cancelled(session, order)
+    elif action == ReplyAction.ROUTE_TO_HUMAN and message.button_id is None and message.text:
+        # Module 7 extension: a free-text message we couldn't classify
+        # as a clear confirm/cancel is exactly the case an AI
+        # conversation reply might resolve without waiting on a human --
+        # an unrecognized *button* id has no natural-language question
+        # to answer, so that case (vanishingly rare in practice, since
+        # only two buttons exist) skips straight to the human queue as
+        # before.
+        logger.info("order_id=%s inbound message resulted in %s", order.id, action.value)
+        return _HandledMessage(
+            order_id=order.id,
+            action=action.value,
+            conversation_message_log_id=inbound_log.id,
+            conversation_inbound_text=message.text,
+        )
     else:
-        # ROUTE_TO_HUMAN or IGNORE: no state change, no automated reply.
+        # ROUTE_TO_HUMAN (button case) or IGNORE: no state change, no automated reply.
         logger.info("order_id=%s inbound message resulted in %s", order.id, action.value)
         return None
 
     logger.info("order_id=%s inbound message resulted in %s", order.id, action.value)
-    return order.id, action.value
+    return _HandledMessage(order_id=order.id, action=action.value)
 
 
 def _enqueue_reply_tasks(order_id: int, action: str) -> None:
@@ -174,6 +202,13 @@ def _enqueue_reply_tasks(order_id: int, action: str) -> None:
         from app.tasks.supplier_order_tasks import place_supplier_orders_for_order
 
         place_supplier_orders_for_order.delay(order_id)
+
+
+def _enqueue_conversation_reply_task(order_id: int, message_log_id: int, inbound_text: str) -> None:
+    """Module 7 extension: imported lazily for the same reason as _enqueue_reply_tasks above."""
+    from app.tasks.conversation_tasks import generate_conversation_reply_task
+
+    generate_conversation_reply_task.delay(order_id, message_log_id, inbound_text)
 
 
 @router.post("/whatsapp", status_code=status.HTTP_200_OK)
@@ -229,7 +264,14 @@ async def receive_message(request: Request):
                 # committed -- see _handle_inbound_message's docstring
                 # for why this must not happen any earlier.
                 if reply_to_enqueue is not None:
-                    _enqueue_reply_tasks(*reply_to_enqueue)
+                    if reply_to_enqueue.action in (ReplyAction.CONFIRM_ORDER.value, ReplyAction.CANCEL_ORDER.value):
+                        _enqueue_reply_tasks(reply_to_enqueue.order_id, reply_to_enqueue.action)
+                    elif reply_to_enqueue.conversation_message_log_id is not None:
+                        _enqueue_conversation_reply_task(
+                            reply_to_enqueue.order_id,
+                            reply_to_enqueue.conversation_message_log_id,
+                            reply_to_enqueue.conversation_inbound_text,
+                        )
             except Exception:
                 # Nothing from this message was durably committed or
                 # (successfully) enqueued -- release its claim so Meta's

@@ -64,6 +64,16 @@ class Product(TimestampMixin, Base):
     # nothing on Shopify yet). Default matches every existing/webhook-
     # sourced row exactly, so this is purely additive.
     origin: Mapped[str] = mapped_column(String(64), default="shopify_webhook")
+    # Module 1 extension (post-publish lifecycle review): why this
+    # product was set back to DRAFT, when the reason is
+    # underperformance rather than Day 11's transient out-of-stock
+    # toggle (set_availability doesn't touch this field, so a Day-11
+    # restock-driven DRAFT stays NULL here) -- lets a human (or a future
+    # dashboard query) tell "temporarily out of stock" apart from
+    # "permanently pulled, proved itself not worth selling" even though
+    # both currently share the same DRAFT status. See
+    # app.tasks.product_lifecycle_tasks.
+    deactivated_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # True only for discovery-sourced rows: ShopifyPublisher.publish_product
     # only ever does a productUpdate (it assumes AutoDS already created the
     # Shopify product) -- this flag tells
@@ -80,6 +90,16 @@ class Product(TimestampMixin, Base):
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     bullet_points: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     seo_search_terms: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # Module 4 (AI creative -- content extension): Claude-generated SEO
+    # meta fields, per-image alt text, and FAQ content -- same "nullable
+    # until Day 8 enrichment runs" reasoning as the three columns above.
+    # Pushed to Shopify's own SEO/image/body fields; no image processing
+    # or new storage needed since these attach to the existing
+    # raw_image_urls.
+    meta_title: Mapped[str | None] = mapped_column(String(70), nullable=True)
+    meta_description: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    image_alt_texts: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    faqs: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     listed_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
 
     raw_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))

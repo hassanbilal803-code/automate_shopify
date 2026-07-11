@@ -55,3 +55,12 @@ class WhatsAppMessageLog(TimestampMixin, Base):
     # auto-acting on the classification.
     confidence: Mapped[float | None] = mapped_column(Float(), nullable=True)
     routed_to_human: Mapped[bool] = mapped_column(default=False)
+    # Module 7 extension (AI conversation responder): set True once
+    # app.tasks.conversation_tasks.generate_conversation_reply
+    # successfully answers this specific inbound message -- at which
+    # point `routed_to_human` is flipped back to False on this same row
+    # (see whatsapp_repo.mark_ai_answered), since a human no longer
+    # needs to look at it. Kept as its own column rather than inferred
+    # from an outbound row existing, so a human-sent reply to the same
+    # order can't be mistaken for an AI one.
+    answered_by_ai: Mapped[bool] = mapped_column(default=False)

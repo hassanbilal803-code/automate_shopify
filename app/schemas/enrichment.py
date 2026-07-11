@@ -45,6 +45,15 @@ def requires_full_review(category: ProductCategory) -> bool:
     return category in REGULATED_CATEGORIES
 
 
+class FaqItem(BaseModel):
+    """Module 4 (AI creative -- content extension): one Q&A pair for a product's FAQ section."""
+
+    model_config = {"extra": "forbid"}
+
+    question: str = Field(min_length=5, max_length=200)
+    answer: str = Field(min_length=5, max_length=1000)
+
+
 class EnrichedListing(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -55,6 +64,20 @@ class EnrichedListing(BaseModel):
     title: str = Field(min_length=10, max_length=255)
     bullet_points: list[str] = Field(min_length=3, max_length=6)
     seo_search_terms: list[str] = Field(min_length=3, max_length=15)
+
+    # Module 4 (AI creative -- content extension): SEO meta fields and
+    # per-image alt text pushed straight to Shopify's own SEO/image
+    # fields (no image processing/storage needed -- these attach to the
+    # existing raw_image_urls), plus a short FAQ section appended to the
+    # product page body. Required (not optional/defaulted) for the same
+    # reason title/bullet_points/seo_search_terms already are: a
+    # regulated-category listing must not reach the storefront with
+    # Claude having silently skipped a field the review gate expects to
+    # see.
+    meta_title: str = Field(min_length=10, max_length=70)
+    meta_description: str = Field(min_length=50, max_length=160)
+    image_alt_texts: list[str] = Field(min_length=1, max_length=10)
+    faqs: list[FaqItem] = Field(min_length=2, max_length=6)
 
     @field_validator("title")
     @classmethod
@@ -80,6 +103,22 @@ class EnrichedListing(BaseModel):
         cleaned = [t.strip().lower() for t in value]
         if any(not t for t in cleaned):
             raise ValueError("seo search terms cannot be blank")
+        return cleaned
+
+    @field_validator("meta_title", "meta_description")
+    @classmethod
+    def meta_fields_must_not_be_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("meta_title/meta_description cannot be blank/whitespace")
+        return stripped
+
+    @field_validator("image_alt_texts")
+    @classmethod
+    def alt_texts_must_be_non_empty(cls, value: list[str]) -> list[str]:
+        cleaned = [t.strip() for t in value]
+        if any(not t for t in cleaned):
+            raise ValueError("image alt texts cannot be blank")
         return cleaned
 
     @property

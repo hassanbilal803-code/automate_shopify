@@ -64,6 +64,8 @@ celery_app = Celery(
         "app.tasks.order_retention_tasks",
         "app.tasks.product_discovery_tasks",
         "app.tasks.supplier_order_tasks",
+        "app.tasks.conversation_tasks",
+        "app.tasks.product_lifecycle_tasks",
     ],
 )
 
@@ -119,7 +121,23 @@ celery_app.conf.update(
         # pipeline -- see app/tasks/product_discovery_tasks.py.
         "discover-trending-products": {
             "task": "app.tasks.product_discovery_tasks.discover_trending_products",
-            "schedule": settings.product_discovery_poll_interval_hours * 60 * 60,
+            "schedule": settings.product_discovery_poll_interval_minutes * 60,
+        },
+        # Module 6 extension: polls CJdropshipping for placed-but-
+        # untracked supplier orders, pushes tracking to Shopify, and
+        # notifies the customer via WhatsApp -- see
+        # app/tasks/supplier_order_tasks.py.
+        "sync-supplier-tracking-numbers": {
+            "task": "app.tasks.supplier_order_tasks.sync_supplier_tracking_numbers",
+            "schedule": settings.supplier_order_tracking_sync_interval_hours * 60 * 60,
+        },
+        # Module 1 extension (post-publish lifecycle review, "Bad
+        # products? -> Remove product"): pulls a discovery-sourced
+        # product that's proven not to sell -- see
+        # app/tasks/product_lifecycle_tasks.py.
+        "review-underperforming-products": {
+            "task": "app.tasks.product_lifecycle_tasks.review_underperforming_products",
+            "schedule": settings.product_lifecycle_review_poll_interval_hours * 60 * 60,
         },
     },
 )

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order import Order, OrderStatus
@@ -34,6 +34,50 @@ async def log_message(
     session.add(entry)
     await session.flush()
     return entry
+
+
+async def get_by_id(session: AsyncSession, message_log_id: int) -> WhatsAppMessageLog | None:
+    return await session.get(WhatsAppMessageLog, message_log_id)
+
+
+async def mark_ai_answered(session: AsyncSession, message_log: WhatsAppMessageLog) -> None:
+    """
+    Module 7 extension (AI conversation responder): the AI successfully
+    answered this specific inbound message -- flips `routed_to_human`
+    back to False on this row so it naturally drops out of
+    list_pending_human_review's queue (a human no longer needs to look
+    at it), and records that it was AI-answered for dashboard visibility.
+    """
+    message_log.routed_to_human = False
+    message_log.answered_by_ai = True
+    await session.flush()
+
+
+async def count_recent_messages_by_direction(session: AsyncSession, *, since: datetime) -> dict[str, int]:
+    """Day 30 [HARDENING] dashboard extension: inbound/outbound WhatsApp activity in a recent window."""
+    stmt = select(WhatsAppMessageLog.direction, func.count()).where(
+        WhatsAppMessageLog.created_at >= since
+    ).group_by(WhatsAppMessageLog.direction)
+    result = await session.execute(stmt)
+    return {direction.value: count for direction, count in result.all()}
+
+
+async def count_recent_routed_to_human(session: AsyncSession, *, since: datetime) -> int:
+    """Day 14 [HIGH] dashboard extension: how many recent inbound messages fell below the confidence threshold and needed a human."""
+    stmt = select(func.count()).select_from(WhatsAppMessageLog).where(
+        WhatsAppMessageLog.created_at >= since, WhatsAppMessageLog.routed_to_human.is_(True)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+async def count_recent_ai_answered(session: AsyncSession, *, since: datetime) -> int:
+    """Module 7 extension dashboard visibility: how many recent inbound messages the AI conversation responder answered without a human."""
+    stmt = select(func.count()).select_from(WhatsAppMessageLog).where(
+        WhatsAppMessageLog.created_at >= since, WhatsAppMessageLog.answered_by_ai.is_(True)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
 
 
 async def purge_expired_messages(session: AsyncSession, *, retention_days: int) -> int:

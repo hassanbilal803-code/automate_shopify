@@ -179,11 +179,19 @@ async def apply_enrichment(
     bullet_points: list[str],
     seo_search_terms: list[str],
     requires_full_review: bool,
+    meta_title: str | None = None,
+    meta_description: str | None = None,
+    image_alt_texts: list[str] | None = None,
+    faqs: list[dict] | None = None,
 ) -> None:
     product.title = title
     product.bullet_points = bullet_points
     product.seo_search_terms = seo_search_terms
     product.requires_full_review = requires_full_review
+    product.meta_title = meta_title
+    product.meta_description = meta_description
+    product.image_alt_texts = image_alt_texts
+    product.faqs = faqs
     product.enrichment_error = None
     await session.flush()
 
@@ -303,6 +311,43 @@ async def list_active_products_for_sync(session: AsyncSession, *, limit: int = 5
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def list_active_discovery_products(session: AsyncSession, *, limit: int = 500) -> list[Product]:
+    """
+    Module 1 extension (post-publish lifecycle review): only discovery-
+    sourced ACTIVE products with a real Shopify id are ever candidates
+    for auto-deactivation -- AutoDS/webhook-sourced products
+    (origin="shopify_webhook") are never touched by this, the same
+    "discovery only changes how the row is created, AutoDS's own
+    products are untouched" boundary Module 1 has kept everywhere else.
+    Ordered by `id` for a stable, deterministic review order across runs.
+    """
+    stmt = (
+        select(Product)
+        .where(
+            Product.status == ProductStatus.ACTIVE,
+            Product.shopify_product_id.is_not(None),
+            Product.origin.like("discovery:%"),
+        )
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def mark_deactivated_underperforming(session: AsyncSession, product: Product, *, reason: str) -> None:
+    """
+    Module 1 extension (post-publish lifecycle review): reuses Day 11's
+    existing DRAFT-status convention for "off the storefront" (same
+    `set_availability` mutation on the Shopify side) rather than a new
+    status -- `deactivated_reason` is what distinguishes this from Day
+    11's transient out-of-stock DRAFT toggle, which never sets it.
+    """
+    product.status = ProductStatus.DRAFT
+    product.deactivated_reason = reason[:500]
+    await session.flush()
 
 
 async def apply_inventory_sync(

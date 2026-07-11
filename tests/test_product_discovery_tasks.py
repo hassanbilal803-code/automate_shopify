@@ -38,14 +38,47 @@ def _candidate(**overrides) -> DiscoveredProductCandidate:
 
 class _FakeSettings:
     database_url = "postgresql+asyncpg://u:p@localhost/db"
+    redis_url = "redis://localhost:6379/0"
     cjdropshipping_api_base_url = "https://cj.example.com"
     cjdropshipping_api_key = "cj-key"
     aliexpress_api_base_url = None
     aliexpress_api_key = None
+    temu_api_base_url = None
+    temu_api_key = None
+    etsy_api_base_url = None
+    etsy_api_key = None
+    amazon_paapi_access_key = None
+    amazon_paapi_secret_key = None
+    amazon_paapi_partner_tag = None
+    amazon_paapi_region = "us-east-1"
+    amazon_paapi_host = "webservices.amazon.com"
+    alibaba_api_base_url = None
+    alibaba_app_key = None
+    alibaba_app_secret = None
+    a1688_api_base_url = None
+    a1688_app_key = None
+    a1688_app_secret = None
+    tiktok_shop_api_base_url = None
+    tiktok_shop_app_key = None
+    tiktok_shop_app_secret = None
+    tiktok_shop_access_token = None
+    cny_to_usd_rate = 0.14
     product_discovery_enable_google_trends = False
+    product_discovery_enable_web_search = False
+    anthropic_api_key = None
+    claude_model = "claude-opus-4-8"
+    claude_daily_spend_cap_usd = 25.0
+    claude_input_price_per_mtok_usd = 3.0
+    claude_output_price_per_mtok_usd = 15.0
     product_discovery_min_score = 60.0
     product_discovery_min_supplier_rating = 3.0
     product_discovery_max_shipping_days = 45
+    product_discovery_max_new_products_per_run = 20
+
+
+class _FakeRedisClient:
+    async def aclose(self):
+        pass
 
 
 class _FakeSession:
@@ -69,6 +102,7 @@ def _wire_common(monkeypatch):
     monkeypatch.setattr(tasks_module, "get_settings", lambda: _FakeSettings())
     monkeypatch.setattr(tasks_module, "create_async_engine", lambda *a, **kw: _FakeEngine())
     monkeypatch.setattr(tasks_module, "AsyncSession", lambda *a, **kw: _FakeSession())
+    monkeypatch.setattr(tasks_module.redis, "from_url", lambda *a, **kw: _FakeRedisClient())
 
     created = []
 
@@ -106,6 +140,19 @@ def _wire_cj_provider(monkeypatch, *, candidates=None, error=None):
             return candidates or []
 
     monkeypatch.setattr(tasks_module, "CJdropshippingClient", _FakeClient)
+
+
+def _wire_aliexpress_provider(monkeypatch, *, candidates=None, error=None):
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def discover(self, *, category=None, limit=50):
+            if error is not None:
+                raise error
+            return candidates or []
+
+    monkeypatch.setattr(tasks_module, "AliExpressClient", _FakeClient)
 
 
 def test_accepted_candidate_creates_product_and_enqueues_pipeline(monkeypatch, _wire_common):
@@ -188,11 +235,11 @@ class TestBuildProviders:
             aliexpress_api_base_url = "https://ali.example.com"
             aliexpress_api_key = "ali-key"
 
-        providers = tasks_module._build_providers(_Settings())
+        providers = tasks_module._build_providers(_Settings(), _FakeRedisClient())
         assert set(providers.keys()) == {"cjdropshipping", "aliexpress"}
 
     def test_google_trends_excluded_unless_explicitly_enabled(self):
-        providers = tasks_module._build_providers(_FakeSettings())
+        providers = tasks_module._build_providers(_FakeSettings(), _FakeRedisClient())
         assert "google_trends" not in providers
 
         class _EnabledSettings(_FakeSettings):
@@ -200,5 +247,128 @@ class TestBuildProviders:
             cjdropshipping_api_key = None
             product_discovery_enable_google_trends = True
 
-        providers = tasks_module._build_providers(_EnabledSettings())
+        providers = tasks_module._build_providers(_EnabledSettings(), _FakeRedisClient())
         assert "google_trends" in providers
+
+    def test_web_trend_search_excluded_unless_enabled_and_api_key_configured(self):
+        providers = tasks_module._build_providers(_FakeSettings(), _FakeRedisClient())
+        assert "web_trend_search" not in providers
+
+        class _EnabledNoKeySettings(_FakeSettings):
+            cjdropshipping_api_base_url = None
+            cjdropshipping_api_key = None
+            product_discovery_enable_web_search = True
+            anthropic_api_key = None
+
+        providers = tasks_module._build_providers(_EnabledNoKeySettings(), _FakeRedisClient())
+        assert "web_trend_search" not in providers  # enabled but no API key -- still excluded
+
+        class _EnabledWithKeySettings(_FakeSettings):
+            cjdropshipping_api_base_url = None
+            cjdropshipping_api_key = None
+            product_discovery_enable_web_search = True
+            anthropic_api_key = "test-key"
+
+        providers = tasks_module._build_providers(_EnabledWithKeySettings(), _FakeRedisClient())
+        assert "web_trend_search" in providers
+
+    def test_temu_and_etsy_included_when_configured(self):
+        class _Settings(_FakeSettings):
+            temu_api_base_url = "https://temu.example.com"
+            temu_api_key = "temu-key"
+            etsy_api_base_url = "https://openapi.etsy.com"
+            etsy_api_key = "etsy-key"
+
+        providers = tasks_module._build_providers(_Settings(), _FakeRedisClient())
+        assert "temu" in providers
+        assert "etsy" in providers
+
+    def test_amazon_paapi_requires_all_three_credentials(self):
+        class _PartialSettings(_FakeSettings):
+            amazon_paapi_access_key = "AKIATEST"
+            amazon_paapi_secret_key = "secret"
+            # partner_tag intentionally left unset
+
+        providers = tasks_module._build_providers(_PartialSettings(), _FakeRedisClient())
+        assert "amazon_paapi" not in providers
+
+        class _FullSettings(_FakeSettings):
+            amazon_paapi_access_key = "AKIATEST"
+            amazon_paapi_secret_key = "secret"
+            amazon_paapi_partner_tag = "mytag-20"
+
+        providers = tasks_module._build_providers(_FullSettings(), _FakeRedisClient())
+        assert "amazon_paapi" in providers
+
+    def test_alibaba_and_1688_included_when_configured(self):
+        class _Settings(_FakeSettings):
+            alibaba_api_base_url = "https://gw.alibaba.com/openapi"
+            alibaba_app_key = "ali-app-key"
+            alibaba_app_secret = "ali-app-secret"
+            a1688_api_base_url = "https://gw.open.1688.com/openapi"
+            a1688_app_key = "1688-app-key"
+            a1688_app_secret = "1688-app-secret"
+
+        providers = tasks_module._build_providers(_Settings(), _FakeRedisClient())
+        assert "alibaba" in providers
+        assert "1688" in providers
+
+    def test_tiktok_shop_requires_all_four_credentials(self):
+        class _PartialSettings(_FakeSettings):
+            tiktok_shop_api_base_url = "https://open-api.tiktokglobalshop.com"
+            tiktok_shop_app_key = "tt-app-key"
+            tiktok_shop_app_secret = "tt-app-secret"
+            # access_token intentionally left unset
+
+        providers = tasks_module._build_providers(_PartialSettings(), _FakeRedisClient())
+        assert "tiktok_shop" not in providers
+
+        class _FullSettings(_FakeSettings):
+            tiktok_shop_api_base_url = "https://open-api.tiktokglobalshop.com"
+            tiktok_shop_app_key = "tt-app-key"
+            tiktok_shop_app_secret = "tt-app-secret"
+            tiktok_shop_access_token = "tt-access-token"
+
+        providers = tasks_module._build_providers(_FullSettings(), _FakeRedisClient())
+        assert "tiktok_shop" in providers
+
+
+def test_same_product_from_two_providers_keeps_cheapest_supplier(monkeypatch, _wire_common):
+    class _AliexpressEnabledSettings(_FakeSettings):
+        aliexpress_api_base_url = "https://ali.example.com"
+        aliexpress_api_key = "ali-key"
+
+    monkeypatch.setattr(tasks_module, "get_settings", lambda: _AliexpressEnabledSettings())
+    _wire_cj_provider(monkeypatch, candidates=[_candidate(source_product_id="CJ1", title="Wireless Charging Pad", raw_cost=Decimal("8.00"))])
+    _wire_aliexpress_provider(
+        monkeypatch, candidates=[_candidate(source_product_id="ALI1", title="wireless charging pad", raw_cost=Decimal("5.00"))]
+    )
+
+    result = asyncio.run(tasks_module._discover_trending_products_async())
+
+    assert result == {"cjdropshipping": 0, "aliexpress": 1}
+    assert len(_wire_common["created"]) == 1
+    assert _wire_common["created"][0]["source_product_id"] == "aliexpress:ALI1"
+
+
+def test_more_accepted_candidates_than_cap_keeps_only_top_scoring(monkeypatch, _wire_common):
+    class _LowCapSettings(_FakeSettings):
+        product_discovery_max_new_products_per_run = 2
+
+    monkeypatch.setattr(tasks_module, "get_settings", lambda: _LowCapSettings())
+    _wire_cj_provider(
+        monkeypatch,
+        candidates=[
+            _candidate(source_product_id="CJ1", title="Product One", estimated_monthly_sales=100),
+            _candidate(source_product_id="CJ2", title="Product Two", estimated_monthly_sales=500),
+            _candidate(source_product_id="CJ3", title="Product Three", estimated_monthly_sales=900),
+        ],
+    )
+
+    result = asyncio.run(tasks_module._discover_trending_products_async())
+
+    assert result == {"cjdropshipping": 2}
+    assert len(_wire_common["created"]) == 2
+    created_ids = {c["source_product_id"] for c in _wire_common["created"]}
+    # The two highest-popularity (hence highest-scoring) candidates survive the cap.
+    assert created_ids == {"cjdropshipping:CJ2", "cjdropshipping:CJ3"}

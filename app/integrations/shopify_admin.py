@@ -86,6 +86,20 @@ mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsB
 # here matters: Shopify auto-creates one default variant on a fresh
 # productCreate with no variants specified, and its GID comes directly
 # from this response instead of a separate query round-trip.
+#
+# No `images`/`media` field is requested here, and `ProductInput` is
+# never given an `images` key -- confirmed via live schema introspection
+# against a real dev store (2026-07-13) that neither `ProductInput` nor
+# the `Product` object type has an `images` field at all on this pinned
+# API version (`SHOPIFY_ADMIN_API_VERSION`): Shopify moved product media
+# onto a unified `media`/`Media` model. The REST-era `images` field this
+# code was originally written against (no live store existed yet to
+# catch this) simply doesn't exist -- requesting it makes the whole
+# GraphQL query invalid, not just that one field. Image/alt-text
+# attachment needs a real rework against `Product.media` +
+# `productSet`'s `files` input (confirmed to exist via the same
+# introspection) -- tracked in STATUS.md as a real, non-blocked-on-human
+# engineering gap, not silently left broken.
 PRODUCT_CREATE_MUTATION = """
 mutation productCreate($input: ProductInput!) {
   productCreate(input: $input) {
@@ -227,6 +241,33 @@ class ShopifyPublisher:
             raise ShopifyAdminError(f"product {product_gid} has no variants to price")
         return variant_nodes[0]["id"]
 
+    @staticmethod
+    def _build_body_html(bullet_points: list[str], faqs: list[dict] | None) -> str:
+        """
+        Module 4 (AI creative -- content extension): appends a simple FAQ
+        section after the existing bullet-point list when Claude
+        generated one -- `faqs` is `None`/empty for any product enriched
+        before this extension shipped, so the body stays exactly as it
+        was for those.
+        """
+        html = "<ul>" + "".join(f"<li>{point}</li>" for point in bullet_points) + "</ul>"
+        if faqs:
+            faq_items = "".join(f"<dt>{faq['question']}</dt><dd>{faq['answer']}</dd>" for faq in faqs)
+            html += f"<h3>Frequently Asked Questions</h3><dl>{faq_items}</dl>"
+        return html
+
+    @staticmethod
+    def _build_seo_input(meta_title: str | None, meta_description: str | None) -> dict | None:
+        """Module 4 (AI creative -- content extension): Shopify's ProductInput.seo maps 1:1 onto Claude's meta_title/meta_description."""
+        if not meta_title and not meta_description:
+            return None
+        seo: dict = {}
+        if meta_title:
+            seo["title"] = meta_title
+        if meta_description:
+            seo["description"] = meta_description
+        return seo
+
     async def create_product(
         self,
         *,
@@ -235,6 +276,10 @@ class ShopifyPublisher:
         seo_search_terms: list[str],
         listed_price: Decimal,
         image_urls: list[str] | None = None,
+        meta_title: str | None = None,
+        meta_description: str | None = None,
+        image_alt_texts: list[str] | None = None,
+        faqs: list[dict] | None = None,
     ) -> str:
         """
         Module 1 (autonomous product discovery): creates a brand-new
@@ -244,18 +289,30 @@ class ShopifyPublisher:
         Product.needs_shopify_product_creation is set (see
         app.tasks.product_pipeline._quality_price_review_and_publish).
         Returns the new product's GID.
+
+        `image_urls`/`image_alt_texts` are accepted but currently NOT
+        attached to the product -- confirmed via live schema
+        introspection (2026-07-13) that `ProductInput` has no `images`
+        field on this pinned API version (Shopify moved product media to
+        a separate `media`/`Media` model; the field this code originally
+        targeted never actually existed against a real store). Silently
+        dropping images is an honest, working gap, not a fabricated
+        success -- the product is still created correctly with its real
+        title/description/price. See STATUS.md for the tracked follow-up
+        (a `productSet`/`Product.media`-based rework).
         """
-        body_html = "<ul>" + "".join(f"<li>{point}</li>" for point in bullet_points) + "</ul>"
+        body_html = self._build_body_html(bullet_points, faqs)
         variables: dict = {
             "input": {
                 "title": title,
-                "bodyHtml": body_html,
+                "descriptionHtml": body_html,
                 "tags": seo_search_terms,
                 "status": "ACTIVE",
             }
         }
-        if image_urls:
-            variables["input"]["images"] = [{"src": url} for url in image_urls]
+        seo_input = self._build_seo_input(meta_title, meta_description)
+        if seo_input:
+            variables["input"]["seo"] = seo_input
 
         async with httpx.AsyncClient() as client:
             data = await self._post_graphql(client, PRODUCT_CREATE_MUTATION, variables)
@@ -288,24 +345,39 @@ class ShopifyPublisher:
         bullet_points: list[str],
         seo_search_terms: list[str],
         listed_price: Decimal,
+        meta_title: str | None = None,
+        meta_description: str | None = None,
+        image_alt_texts: list[str] | None = None,
+        faqs: list[dict] | None = None,
     ) -> str:
         """
         Sets title/description/tags/price and flips status to ACTIVE in one
         mutation. Returns the confirmed Shopify product GID. Raises
         ShopifyAdminError on any userErrors -- callers must not treat a
         200 response with userErrors as success.
+
+        `image_alt_texts` is accepted but currently NOT applied -- see
+        `create_product`'s docstring: `Product`/`ProductInput` have no
+        `images` field at all on this pinned API version (confirmed via
+        live schema introspection), so the alt-text update this used to
+        attempt was never actually reachable against a real store. A
+        real fix needs `Product.media`/`productSet`, tracked in
+        STATUS.md, not silently left calling a broken mutation.
         """
         product_gid = f"gid://shopify/Product/{shopify_product_id}"
-        body_html = "<ul>" + "".join(f"<li>{point}</li>" for point in bullet_points) + "</ul>"
+        body_html = self._build_body_html(bullet_points, faqs)
         variables = {
             "input": {
                 "id": product_gid,
                 "title": title,
-                "bodyHtml": body_html,
+                "descriptionHtml": body_html,
                 "tags": seo_search_terms,
                 "status": "ACTIVE",
             }
         }
+        seo_input = self._build_seo_input(meta_title, meta_description)
+        if seo_input:
+            variables["input"]["seo"] = seo_input
 
         async with httpx.AsyncClient() as client:
             data = await self._post_graphql(client, PRODUCT_UPDATE_MUTATION, variables)

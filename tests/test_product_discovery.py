@@ -4,7 +4,13 @@ from __future__ import annotations
 from decimal import Decimal
 
 from app.integrations.trend_providers import DiscoveredProductCandidate
-from app.services.product_discovery import is_rejected, score_candidate
+from app.services.product_discovery import (
+    ScoredCandidate,
+    is_rejected,
+    rank_and_cap,
+    score_candidate,
+    select_cheapest_across_providers,
+)
 
 
 def _candidate(**overrides) -> DiscoveredProductCandidate:
@@ -114,3 +120,67 @@ class TestIsRejected:
 
     def test_custom_thresholds_are_respected(self):
         assert is_rejected(_candidate(supplier_rating=Decimal("3.5")), min_supplier_rating=Decimal("4.0")) is not None
+
+
+class TestSelectCheapestAcrossProviders:
+    def test_same_titled_candidate_from_two_providers_keeps_cheapest(self):
+        scored = [
+            ScoredCandidate(
+                provider_name="cjdropshipping",
+                candidate=_candidate(source_product_id="cj1", title="Wireless Charging Pad", raw_cost=Decimal("8.00")),
+                score=Decimal("70"),
+            ),
+            ScoredCandidate(
+                provider_name="aliexpress",
+                candidate=_candidate(source_product_id="ali1", title="wireless charging pad", raw_cost=Decimal("5.00")),
+                score=Decimal("65"),
+            ),
+        ]
+
+        result = select_cheapest_across_providers(scored)
+
+        assert len(result) == 1
+        assert result[0].provider_name == "aliexpress"
+        assert result[0].candidate.raw_cost == Decimal("5.00")
+
+    def test_distinctly_titled_candidates_all_kept(self):
+        scored = [
+            ScoredCandidate(provider_name="cjdropshipping", candidate=_candidate(title="Wireless Charging Pad"), score=Decimal("70")),
+            ScoredCandidate(provider_name="aliexpress", candidate=_candidate(title="LED Strip Lights"), score=Decimal("65")),
+        ]
+
+        assert len(select_cheapest_across_providers(scored)) == 2
+
+    def test_equal_price_keeps_first_seen(self):
+        first = ScoredCandidate(
+            provider_name="cjdropshipping",
+            candidate=_candidate(source_product_id="cj1", title="Same Product", raw_cost=Decimal("5.00")),
+            score=Decimal("70"),
+        )
+        second = ScoredCandidate(
+            provider_name="aliexpress",
+            candidate=_candidate(source_product_id="ali1", title="Same Product", raw_cost=Decimal("5.00")),
+            score=Decimal("65"),
+        )
+
+        result = select_cheapest_across_providers([first, second])
+
+        assert len(result) == 1
+        assert result[0].provider_name == "cjdropshipping"
+
+
+class TestRankAndCap:
+    def test_keeps_only_top_n_by_score(self):
+        scored = [
+            ScoredCandidate(provider_name="p", candidate=_candidate(source_product_id=str(i), title=f"Product {i}"), score=Decimal(i))
+            for i in range(5)
+        ]
+
+        result = rank_and_cap(scored, max_count=2)
+
+        assert [item.score for item in result] == [Decimal("4"), Decimal("3")]
+
+    def test_fewer_candidates_than_cap_returns_all(self):
+        scored = [ScoredCandidate(provider_name="p", candidate=_candidate(), score=Decimal("50"))]
+
+        assert len(rank_and_cap(scored, max_count=20)) == 1

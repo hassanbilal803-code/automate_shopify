@@ -148,6 +148,10 @@ async def _quality_price_review_and_publish(
                 seo_search_terms=product.seo_search_terms,
                 listed_price=listed_price,
                 image_urls=product.raw_image_urls,
+                meta_title=product.meta_title,
+                meta_description=product.meta_description,
+                image_alt_texts=product.image_alt_texts,
+                faqs=product.faqs,
             )
         else:
             shopify_product_id = await publisher.publish_product(
@@ -156,6 +160,10 @@ async def _quality_price_review_and_publish(
                 bullet_points=product.bullet_points,
                 seo_search_terms=product.seo_search_terms,
                 listed_price=listed_price,
+                meta_title=product.meta_title,
+                meta_description=product.meta_description,
+                image_alt_texts=product.image_alt_texts,
+                faqs=product.faqs,
             )
     except ShopifyAdminError as exc:
         await product_repo.mark_enrichment_failed(session, product, error=f"publish failed: {exc}")
@@ -224,6 +232,10 @@ async def _run_pipeline(
         bullet_points=enriched.bullet_points,
         seo_search_terms=enriched.seo_search_terms,
         requires_full_review=enriched.requires_full_review,
+        meta_title=enriched.meta_title,
+        meta_description=enriched.meta_description,
+        image_alt_texts=enriched.image_alt_texts,
+        faqs=[faq.model_dump() for faq in enriched.faqs],
     )
 
     await _quality_price_review_and_publish(

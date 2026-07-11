@@ -214,8 +214,15 @@ class TestProductRepo:
             bullet_points=["Fast", "Durable", "Fun"],
             seo_search_terms=["toy car", "rc car", "kids toy"],
             requires_full_review=False,
+            meta_title="Remote Control Toy Car - Fun for Kids",
+            meta_description="A fast, durable remote control toy car built for hours of fun.",
+            image_alt_texts=["Red remote control toy car"],
+            faqs=[{"question": "What age is this for?", "answer": "Ages 6 and up."}],
         )
         assert product.title == "Remote Control Toy Car"
+        assert product.meta_title == "Remote Control Toy Car - Fun for Kids"
+        assert product.image_alt_texts == ["Red remote control toy car"]
+        assert product.faqs == [{"question": "What age is this for?", "answer": "Ages 6 and up."}]
 
         await product_repo.apply_pricing(db_session, product, listed_price=Decimal("1450"))
         assert product.listed_price == Decimal("1450")
@@ -332,6 +339,82 @@ class TestProductRepo:
         assert never_attempted_and_stale.id in stale_ids
         assert never_attempted_but_recent.id not in stale_ids
         assert stale_but_legitimately_retrying.id not in stale_ids
+
+    async def test_list_active_discovery_products_excludes_webhook_sourced_and_unpublished(self, db_session):
+        """
+        Module 1 extension (post-publish lifecycle review): only
+        discovery-sourced ACTIVE products with a real Shopify id are in
+        scope -- an AutoDS/webhook-sourced ACTIVE product must never be
+        touched by this, and an unpublished discovery product has
+        nothing live to deactivate yet.
+        """
+        discovery_active = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="lifecycle-discovery-active-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Discovery Widget",
+            origin="discovery:cjdropshipping",
+        )
+        await product_repo.mark_published(
+            db_session, discovery_active, shopify_product_id="gid://shopify/Product/lifecycle-1"
+        )
+
+        await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="lifecycle-discovery-unpublished-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Not Yet Published Widget",
+            origin="discovery:cjdropshipping",
+        )
+
+        webhook_active = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="lifecycle-webhook-active-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Webhook Widget",
+        )
+        await product_repo.apply_pricing(db_session, webhook_active, listed_price=Decimal("19.99"))
+        await product_repo.mark_published(
+            db_session, webhook_active, shopify_product_id="gid://shopify/Product/lifecycle-2"
+        )
+
+        candidates = await product_repo.list_active_discovery_products(db_session, limit=500)
+        candidate_ids = {p.id for p in candidates}
+
+        assert discovery_active.id in candidate_ids
+        assert webhook_active.id not in candidate_ids
+        assert all(p.origin.startswith("discovery:") for p in candidates)
+
+    async def test_mark_deactivated_underperforming_sets_draft_and_reason(self, db_session):
+        product = await product_repo.create_discovered_product(
+            db_session,
+            source_product_id="lifecycle-deactivate-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Underperforming Widget",
+            origin="discovery:cjdropshipping",
+        )
+        await product_repo.mark_published(db_session, product, shopify_product_id="gid://shopify/Product/lifecycle-3")
+
+        await product_repo.mark_deactivated_underperforming(db_session, product, reason="0 orders after 14+ days live")
+
+        assert product.status == ProductStatus.DRAFT
+        assert product.deactivated_reason == "0 orders after 14+ days live"
 
 
 class TestInventorySync:
@@ -938,6 +1021,32 @@ class TestWhatsAppRepo:
         assert entry.direction == MessageDirection.INBOUND
         assert entry.confidence == 0.95
 
+    async def test_get_by_id_returns_the_row(self, db_session):
+        entry = await whatsapp_repo.log_message(
+            db_session, phone="+923001234567", direction=MessageDirection.INBOUND, body="hi"
+        )
+        fetched = await whatsapp_repo.get_by_id(db_session, entry.id)
+        assert fetched is not None
+        assert fetched.id == entry.id
+
+    async def test_get_by_id_returns_none_for_missing_row(self, db_session):
+        assert await whatsapp_repo.get_by_id(db_session, 999_999_999) is None
+
+    async def test_mark_ai_answered_flips_routed_to_human_and_sets_answered_by_ai(self, db_session):
+        entry = await whatsapp_repo.log_message(
+            db_session,
+            phone="+923001234567",
+            direction=MessageDirection.INBOUND,
+            body="when will it arrive?",
+            routed_to_human=True,
+        )
+        assert entry.answered_by_ai is False
+
+        await whatsapp_repo.mark_ai_answered(db_session, entry)
+
+        assert entry.routed_to_human is False
+        assert entry.answered_by_ai is True
+
     async def test_purge_expired_messages_deletes_only_old_rows(self, db_session):
         old_entry = await whatsapp_repo.log_message(
             db_session, phone="+923001234567", direction=MessageDirection.INBOUND, body="old message"
@@ -1199,6 +1308,29 @@ class TestOrderLineItemRepo:
         assert placed_untracked.id in awaiting_ids
         assert never_placed.id not in awaiting_ids
         assert placed_tracked.id not in awaiting_ids
+
+    async def test_count_orders_for_product_counts_distinct_orders_regardless_of_status(self, db_session):
+        """Module 1 extension (post-publish lifecycle review): a demand check, not a revenue check -- every order counts, even if later cancelled/RTO'd."""
+        order_a = await self._make_order(db_session, "count-orders-a")
+        order_b = await self._make_order(db_session, "count-orders-b")
+        await order_line_item_repo.create_line_items(
+            db_session,
+            order_a.id,
+            [ParsedLineItem(source_product_id="gid://shopify/Product/count-1", vendor="VendorA", quantity=1, unit_price=Decimal("10.00"))],
+        )
+        await order_line_item_repo.create_line_items(
+            db_session,
+            order_b.id,
+            [ParsedLineItem(source_product_id="gid://shopify/Product/count-1", vendor="VendorA", quantity=2, unit_price=Decimal("10.00"))],
+        )
+
+        count = await order_line_item_repo.count_orders_for_product(db_session, "gid://shopify/Product/count-1")
+        assert count == 2
+
+        never_ordered_count = await order_line_item_repo.count_orders_for_product(
+            db_session, "gid://shopify/Product/never-ordered"
+        )
+        assert never_ordered_count == 0
 
 
 class TestBlacklistRepo:
@@ -1563,3 +1695,186 @@ class TestDashboardRepo:
 
         after = await dashboard_repo.count_recent_discovered_products_by_origin(db_session, since=future_since)
         assert after == {}
+
+    async def _make_order_with_line_item(self, db_session, shopify_order_id: str):
+        order = await order_repo.create_order(
+            db_session,
+            shopify_order_id=shopify_order_id,
+            market=MarketLocale.INTERNATIONAL,
+            customer_phone="03001234567",
+            address_line="Test Address",
+            subtotal=Decimal("10.00"),
+            currency="USD",
+            risk_tag=RiskTag.CLEAR,
+        )
+        items = await order_line_item_repo.create_line_items(
+            db_session,
+            order.id,
+            [ParsedLineItem(source_product_id="dashboard-cj-1", vendor="cj", quantity=1, unit_price=Decimal("10.00"))],
+        )
+        return order, items[0]
+
+    async def test_count_supplier_order_line_items_by_state(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        baseline = await dashboard_repo.count_supplier_order_line_items_by_state(db_session, since=since)
+
+        _, placed_only = await self._make_order_with_line_item(db_session, "dashboard-repo-supplier-1")
+        await order_line_item_repo.apply_supplier_order(
+            db_session, placed_only, supplier_order_id="CJORD-1", placed_at=datetime.now(timezone.utc)
+        )
+
+        _, placed_and_tracked = await self._make_order_with_line_item(db_session, "dashboard-repo-supplier-2")
+        await order_line_item_repo.apply_supplier_order(
+            db_session, placed_and_tracked, supplier_order_id="CJORD-2", placed_at=datetime.now(timezone.utc)
+        )
+        await order_line_item_repo.apply_tracking(
+            db_session, placed_and_tracked, tracking_number="TRACK1", tracking_carrier="CJPacket"
+        )
+
+        _, failed = await self._make_order_with_line_item(db_session, "dashboard-repo-supplier-3")
+        await order_line_item_repo.mark_supplier_order_failed(db_session, failed, error="not configured")
+
+        after = await dashboard_repo.count_supplier_order_line_items_by_state(db_session, since=since)
+
+        assert after["placed"] - baseline["placed"] == 2
+        assert after["tracked"] - baseline["tracked"] == 1
+        assert after["failed"] - baseline["failed"] == 1
+
+    async def test_count_supplier_order_line_items_excludes_before_window(self, db_session):
+        future_since = datetime.now(timezone.utc) + timedelta(minutes=10)
+        _, item = await self._make_order_with_line_item(db_session, "dashboard-repo-supplier-4")
+        await order_line_item_repo.apply_supplier_order(
+            db_session, item, supplier_order_id="CJORD-4", placed_at=datetime.now(timezone.utc)
+        )
+
+        after = await dashboard_repo.count_supplier_order_line_items_by_state(db_session, since=future_since)
+        assert after == {"placed": 0, "tracked": 0, "failed": 0}
+
+    async def test_count_enrichment_failed_products(self, db_session):
+        baseline = await dashboard_repo.count_enrichment_failed_products(db_session)
+
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="dashboard-repo-enrichment-failed-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Widget",
+        )
+        await product_repo.mark_enrichment_failed(db_session, product, error="exhausted retries")
+
+        after = await dashboard_repo.count_enrichment_failed_products(db_session)
+        assert after - baseline == 1
+
+    async def test_count_pending_review_products(self, db_session):
+        baseline = await dashboard_repo.count_pending_review_products(db_session)
+
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="dashboard-repo-pending-review-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HEALTH,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Widget",
+        )
+        await product_repo.mark_pending_review(db_session, product)
+
+        after = await dashboard_repo.count_pending_review_products(db_session)
+        assert after - baseline == 1
+
+    async def test_count_pending_review_ad_copy(self, db_session):
+        baseline = await dashboard_repo.count_pending_review_ad_copy(db_session)
+
+        product = await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id="dashboard-repo-ad-copy-pending-1",
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Widget",
+        )
+        await ad_copy_repo.create_ad_copy(
+            db_session,
+            product_id=product.id,
+            headline="Headline",
+            body="Body",
+            compliance_status=AdCopyComplianceStatus.COMPLIANT,
+            rewrite_attempts=0,
+            requires_full_review=True,
+        )
+
+        after = await dashboard_repo.count_pending_review_ad_copy(db_session)
+        assert after - baseline == 1
+
+    async def test_count_supplier_order_failures(self, db_session):
+        baseline = await dashboard_repo.count_supplier_order_failures(db_session)
+
+        _, item = await self._make_order_with_line_item(db_session, "dashboard-repo-supplier-failures-1")
+        await order_line_item_repo.mark_supplier_order_failed(db_session, item, error="not configured")
+
+        after = await dashboard_repo.count_supplier_order_failures(db_session)
+        assert after - baseline == 1
+
+
+class TestWhatsAppRepoDashboardExtension:
+    async def test_count_recent_messages_by_direction(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        baseline = await whatsapp_repo.count_recent_messages_by_direction(db_session, since=since)
+
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="hi"
+        )
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.OUTBOUND, body="hello back"
+        )
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.OUTBOUND, body="another"
+        )
+
+        after = await whatsapp_repo.count_recent_messages_by_direction(db_session, since=since)
+        assert after["inbound"] - baseline.get("inbound", 0) == 1
+        assert after["outbound"] - baseline.get("outbound", 0) == 2
+
+    async def test_count_recent_messages_excludes_before_window(self, db_session):
+        future_since = datetime.now(timezone.utc) + timedelta(minutes=10)
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="hi"
+        )
+
+        after = await whatsapp_repo.count_recent_messages_by_direction(db_session, since=future_since)
+        assert after == {}
+
+    async def test_count_recent_routed_to_human(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        baseline = await whatsapp_repo.count_recent_routed_to_human(db_session, since=since)
+
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="unclear", routed_to_human=True
+        )
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="confirm", routed_to_human=False
+        )
+
+        after = await whatsapp_repo.count_recent_routed_to_human(db_session, since=since)
+        assert after - baseline == 1
+
+    async def test_count_recent_ai_answered(self, db_session):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        baseline = await whatsapp_repo.count_recent_ai_answered(db_session, since=since)
+
+        answered_entry = await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="when will it arrive?"
+        )
+        await whatsapp_repo.mark_ai_answered(db_session, answered_entry)
+        await whatsapp_repo.log_message(
+            db_session, phone="03001234567", direction=MessageDirection.INBOUND, body="confirm"
+        )
+
+        after = await whatsapp_repo.count_recent_ai_answered(db_session, since=since)
+        assert after - baseline == 1
