@@ -22,6 +22,7 @@ this directly wherever you have DB access:
     python scripts/business_dashboard.py ai-usage
     python scripts/business_dashboard.py whatsapp
     python scripts/business_dashboard.py workers
+    python scripts/business_dashboard.py metafield-quality
 
 Once a real admin-auth story exists, the aggregation logic this script
 calls (app/services/dashboard.py, app/repositories/dashboard_repo.py)
@@ -47,7 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.ai.spend_tracker import get_today_spend
 from app.core.config import get_settings
-from app.repositories import dashboard_repo, guardrail_alert_repo, whatsapp_repo
+from app.repositories import dashboard_repo, guardrail_alert_repo, product_attribute_repo, whatsapp_repo
 from app.services.dashboard import DashboardSnapshot, Metric, build_dashboard_snapshot
 
 ALERT_WINDOW = timedelta(days=7)
@@ -264,18 +265,53 @@ async def _fetch_ai_usage() -> tuple[Decimal, Decimal]:
         spend = await get_today_spend(redis_client)
     finally:
         await redis_client.aclose()
-    return spend, Decimal(str(settings.claude_daily_spend_cap_usd))
+    return spend, Decimal(str(settings.ai_daily_spend_cap_usd))
 
 
 def _print_ai_usage(spend: Decimal, cap: Decimal) -> None:
-    """Day 8 [CRITICAL] dashboard extension: today's Claude spend vs. the hard daily cap -- same Redis counter app.ai.spend_tracker enforces against."""
+    """Day 8 [CRITICAL] dashboard extension: today's AI provider spend vs. the hard daily cap -- same Redis counter app.ai.spend_tracker enforces against."""
     print("=" * 60)
-    print("AI (Claude) Usage -- today (UTC)")
+    print("AI (Gemini) Usage -- today (UTC)")
     print("=" * 60)
     print(f"\n  spend so far: ${spend}")
     print(f"  daily cap:    ${cap}")
     pct = (spend / cap * 100) if cap > 0 else Decimal("0")
     print(f"  utilization:  {pct:.1f}%")
+    print("=" * 60)
+
+
+async def _fetch_metafield_quality() -> dict:
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            return await product_attribute_repo.get_quality_stats(session)
+    finally:
+        await engine.dispose()
+
+
+def _print_metafield_quality(stats: dict) -> None:
+    """
+    AI-Powered Shopify Category Metafields dashboard extension: how much
+    of the catalog's Color/Pattern/Material/etc. is actually filled in,
+    and from where -- the user's explicit ask for visibility into what
+    was filled by real supplier data vs. AI inference vs. still pending
+    a human in the review queue (scripts/review_product_attributes.py).
+    """
+    print("=" * 60)
+    print("Metafield Quality (product_attribute_values, all-time)")
+    print("=" * 60)
+    print(f"\n  {'total attributes recorded':<30} {stats['total_attributes']}")
+    print(f"  {'filled from supplier':<30} {stats['filled_from_supplier']}")
+    print(f"  {'filled by AI':<30} {stats['filled_by_ai']}")
+    print(f"  {'written to Shopify':<30} {stats['written_to_shopify']}")
+    print(f"  {'pending human review':<30} {stats['pending_human_review']}")
+    avg_confidence = stats["avg_ai_confidence"]
+    print(f"  {'avg AI confidence':<30} {f'{avg_confidence * 100:.1f}%' if avg_confidence is not None else 'n/a'}")
+    print(
+        "\nUse scripts/review_product_attributes.py to act on pending-review rows "
+        "(never blocks a product's own publish -- see that script's docstring)."
+    )
     print("=" * 60)
 
 
@@ -362,9 +398,10 @@ def main() -> None:
     subparsers.add_parser("discovery", help="print accepted product-discovery counts by provider")
     subparsers.add_parser("supplier-orders", help="print supplier order placement/tracking counts")
     subparsers.add_parser("failed-jobs", help="print the all-time backlog of failed/pending-review jobs")
-    subparsers.add_parser("ai-usage", help="print today's Claude spend vs. the daily cap")
+    subparsers.add_parser("ai-usage", help="print today's AI provider spend vs. the daily cap")
     subparsers.add_parser("whatsapp", help="print recent WhatsApp message activity")
     subparsers.add_parser("workers", help="print live Celery worker/task status")
+    subparsers.add_parser("metafield-quality", help="print Shopify category-metafield fill-rate/source/confidence stats")
 
     args = parser.parse_args()
 
@@ -389,6 +426,9 @@ def main() -> None:
     elif args.command == "workers":
         status = _fetch_worker_status()
         _print_worker_status(status)
+    elif args.command == "metafield-quality":
+        stats = asyncio.run(_fetch_metafield_quality())
+        _print_metafield_quality(stats)
     else:
         snapshot = asyncio.run(_fetch_snapshot())
         _print_snapshot(snapshot)

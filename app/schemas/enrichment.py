@@ -1,7 +1,7 @@
 """
-Day 8: strict Pydantic schemas for Claude's structured product-enrichment
+Day 8: strict Pydantic schemas for the AI provider's structured product-enrichment
 output. These are passed as the tool-use / structured-output schema to
-the Claude SDK — a malformed or half-generated response should fail
+the AI provider SDK — a malformed or half-generated response should fail
 validation loudly rather than publish garbage to the storefront.
 
 Day 8 [HIGH] add-on: `requires_full_review` flags the regulated
@@ -72,7 +72,7 @@ class EnrichedListing(BaseModel):
     # product page body. Required (not optional/defaulted) for the same
     # reason title/bullet_points/seo_search_terms already are: a
     # regulated-category listing must not reach the storefront with
-    # Claude having silently skipped a field the review gate expects to
+    # the AI provider having silently skipped a field the review gate expects to
     # see.
     meta_title: str = Field(min_length=10, max_length=70)
     meta_description: str = Field(min_length=50, max_length=160)
@@ -130,7 +130,7 @@ class EnrichedListing(BaseModel):
         """
         Day 8 localization rule: Roman Urdu/English mix for Pakistani
         suppliers, clean English for Western markets. This is documentation
-        of the rule for callers building the Claude prompt, not enforced
+        of the rule for callers building the AI prompt, not enforced
         here — language quality isn't schema-validatable.
         """
         return "roman_urdu_english_mix" if self.market == MarketLocale.PAKISTAN_DOMESTIC else "clean_english"

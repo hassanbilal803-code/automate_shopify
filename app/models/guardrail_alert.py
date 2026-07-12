@@ -1,5 +1,5 @@
 """
-Day 26 [HARDENING]: durable record of every guardrail breach (Claude
+Day 26 [HARDENING]: durable record of every guardrail breach (AI-provider
 spend cap, stockout circuit breaker, ROAS floor, chargeback ceiling,
 ad account concentration) -- see app/services/alerting.py, the single
 choke point every guardrail breach flows through. Gives Day 30's
@@ -27,7 +27,7 @@ class GuardrailAlert(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     # Short, stable machine-readable identifier for which guardrail
-    # fired (e.g. "claude_daily_spend_cap", "stockout_circuit_breaker")
+    # fired (e.g. "ai_daily_spend_cap", "stockout_circuit_breaker")
     # -- not a free-text message, so a future dashboard/alert router can
     # group and filter on it reliably.
     name: Mapped[str] = mapped_column(String(100), index=True)

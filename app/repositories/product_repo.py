@@ -92,6 +92,7 @@ async def create_discovered_product(
     raw_title: str,
     origin: str,
     raw_description: str | None = None,
+    source_url: str | None = None,
 ) -> Product:
     """
     Module 1 (autonomous product discovery): same idempotent
@@ -100,7 +101,10 @@ async def create_discovered_product(
     rather than duplicating it) -- distinct in setting
     needs_shopify_product_creation=True, since a discovered candidate
     doesn't exist on Shopify at all yet, unlike a webhook-sourced
-    product (where AutoDS already created it there).
+    product (where AutoDS already created it there). `source_url` --
+    a real link back to the original supplier/marketplace listing, when
+    the discovery provider found one (see DiscoveredProductCandidate's
+    own docstring for why most providers still report None here).
     """
     stmt = (
         pg_insert(Product)
@@ -116,6 +120,7 @@ async def create_discovered_product(
             raw_description=raw_description,
             origin=origin,
             needs_shopify_product_creation=True,
+            source_url=source_url,
         )
         .on_conflict_do_update(
             index_elements=[Product.source_product_id],
@@ -125,6 +130,7 @@ async def create_discovered_product(
                 "raw_image_urls": raw_image_urls,
                 "raw_title": raw_title,
                 "raw_description": raw_description,
+                "source_url": source_url,
             },
         )
         .returning(Product)
@@ -276,7 +282,7 @@ async def list_never_attempted_pending_enrichment(
     `enrichment_attempts == 0` is what makes this safe to sweep and
     re-enqueue automatically: `process_pipeline._run_pipeline` increments
     and commits this counter before any transient-error retry path runs,
-    so a product legitimately mid-retry (e.g. waiting out a Claude
+    so a product legitimately mid-retry (e.g. waiting out an AI
     spend-cap reset, which can take up to ~24h) always has
     enrichment_attempts >= 1 and is correctly left alone here -- only a
     product whose task was never attempted even once matches.
@@ -400,6 +406,36 @@ async def record_inventory_sync_failure(session: AsyncSession, product: Product)
     product.inventory_sync_consecutive_failures = new_count
     await session.flush()
     return new_count
+
+
+async def save_three_d_model(
+    session: AsyncSession, product: Product, *, model_url: str, source_image_url: str, generated_at: datetime
+) -> None:
+    """
+    3D Model Generation Engine: records a successfully generated-and-
+    attached GLB. `source_image_url` is what
+    app.tasks.three_d_generation_tasks compares against on a later
+    publish/resume to decide whether to reuse this model (same image) or
+    regenerate (image changed) -- see that task's own docstring.
+    """
+    product.three_d_model_url = model_url
+    product.three_d_model_source_image_url = source_image_url
+    product.three_d_model_generated_at = generated_at
+    await session.flush()
+
+
+async def save_product_video(
+    session: AsyncSession, product: Product, *, video_url: str, source_image_url: str, generated_at: datetime
+) -> None:
+    """
+    Video Generation Engine: same shape as save_three_d_model -- records
+    a successfully generated-and-attached product video, keyed for reuse
+    against the source image it was generated from.
+    """
+    product.product_video_url = video_url
+    product.product_video_source_image_url = source_image_url
+    product.product_video_generated_at = generated_at
+    await session.flush()
 
 
 async def set_supplier_source(session: AsyncSession, product: Product, *, source: SupplierSource) -> None:

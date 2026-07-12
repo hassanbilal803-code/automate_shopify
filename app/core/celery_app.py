@@ -4,7 +4,7 @@ Day 10: Celery app for the product enrichment/pricing/publish pipeline.
 Uses Redis as both broker and result backend -- no new infra beyond what
 Day 6 already stood up. `task_acks_late` + `worker_prefetch_multiplier=1`
 mean a worker that crashes mid-task redelivers the task instead of losing
-it, which matters once tasks call paid external APIs (Claude, Shopify) and
+it, which matters once tasks call paid external APIs (AI provider, Shopify) and
 we need at-least-once execution semantics, not at-most-once.
 
 Tasks in this codebase manage their own asyncio event loop (`asyncio.run()`
@@ -66,6 +66,8 @@ celery_app = Celery(
         "app.tasks.supplier_order_tasks",
         "app.tasks.conversation_tasks",
         "app.tasks.product_lifecycle_tasks",
+        "app.tasks.three_d_generation_tasks",
+        "app.tasks.video_generation_tasks",
     ],
 )
 

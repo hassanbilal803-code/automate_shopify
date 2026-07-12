@@ -1,31 +1,34 @@
 """
-Day 8: Multi-Lingual AI Enrichment via the real Anthropic Claude SDK.
+Day 8: Multi-Lingual AI Enrichment via the configured AIProvider (Google
+Gemini; see app/integrations/ai/).
 
-Claude only ever produces title/bullet_points/seo_search_terms -- everything
-else on the listing (source_product_id, market, category) is data we already
-know and must not let the model invent or overwrite. `ClaudeEnrichmentDraft`
-is the narrow structured-output contract Claude is constrained to; the
-result is then folded into the full `EnrichedListing` schema (app/schemas/
+The AI only ever produces title/bullet_points/seo_search_terms/meta_title/
+meta_description/image_alt_texts/faqs -- everything else on the listing
+(source_product_id, market, category) is data we already know and must not
+let the model invent or overwrite. `EnrichmentDraft` is the narrow
+structured-output contract the provider is constrained to; the result is
+then folded into the full `EnrichedListing` schema (app/schemas/
 enrichment.py), which re-validates everything (unique/non-blank bullets,
 title length, etc.) as defense in depth -- a schema-conformant draft from
-Claude still goes through the same gate a hand-built one would.
+the AI still goes through the same gate a hand-built one would.
 
 Spend is checked *before* every call and recorded *after* every call,
 against the Day 8 [CRITICAL] hard daily cap in app/ai/spend_tracker.py --
-never call the API without the pre-check, and never skip recording spend
-just because the call ended in a refusal (Anthropic may still bill partial
-usage on some stop reasons; recording is unconditional on any billed usage).
+never call the provider without the pre-check, and never skip recording
+spend just because the call ended in a refusal (some providers still bill
+partial usage on certain stop reasons; recording is unconditional on any
+billed usage).
 """
 from __future__ import annotations
 
 import logging
 
-import anthropic
 from pydantic import BaseModel, Field, ValidationError
 from redis.asyncio import Redis
 
 from app.ai.spend_tracker import assert_within_spend_cap, estimate_cost_usd, record_spend
 from app.core.config import Settings
+from app.integrations.ai.base import AIProviderError, get_ai_provider
 from app.models.product import Product
 from app.schemas.enrichment import EnrichedListing, FaqItem, MarketLocale, requires_full_review
 
@@ -49,19 +52,19 @@ class EnrichmentError(Exception):
 
 
 class EnrichmentRefused(EnrichmentError):
-    """Claude's safety classifiers declined the request (stop_reason == 'refusal')."""
+    """The AI provider's safety classifiers declined the request."""
 
     def __init__(self, category: str | None):
         self.category = category
-        super().__init__(f"Claude refused the enrichment request (category={category})")
+        super().__init__(f"AI provider refused the enrichment request (category={category})")
 
 
 class EnrichmentValidationError(EnrichmentError):
-    """Claude's structured output didn't survive re-validation against EnrichedListing."""
+    """The AI provider's structured output didn't survive re-validation against EnrichedListing."""
 
 
-class ClaudeEnrichmentDraft(BaseModel):
-    """Narrow structured-output contract -- only what Claude is allowed to generate."""
+class EnrichmentDraft(BaseModel):
+    """Narrow structured-output contract -- only what the AI provider is allowed to generate."""
 
     model_config = {"extra": "forbid"}
 
@@ -103,40 +106,31 @@ async def enrich_product(
     redis_client: Redis,
     settings: Settings,
 ) -> EnrichedListing:
-    if not settings.anthropic_api_key:
-        raise EnrichmentError("ANTHROPIC_API_KEY is not configured")
+    if not settings.gemini_api_key:
+        raise EnrichmentError("GEMINI_API_KEY is not configured")
 
     await assert_within_spend_cap(redis_client, settings)
 
-    async with anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key) as client:
-        try:
-            response = await client.messages.parse(
-                model=settings.claude_model,
-                max_tokens=2000,
-                thinking={"type": "disabled"},
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": _build_user_prompt(product)}],
-                output_format=ClaudeEnrichmentDraft,
-            )
-        except anthropic.RateLimitError as exc:
-            raise EnrichmentError(f"Claude rate limited: {exc}") from exc
-        except anthropic.APIConnectionError as exc:
-            raise EnrichmentError(f"Claude connection error: {exc}") from exc
-        except anthropic.APIStatusError as exc:
-            raise EnrichmentError(f"Claude API error ({exc.status_code}): {exc.message}") from exc
+    provider = get_ai_provider(settings)
+    try:
+        result = await provider.generate_structured(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=_build_user_prompt(product),
+            response_schema=EnrichmentDraft,
+            max_tokens=2000,
+        )
+    except AIProviderError as exc:
+        raise EnrichmentError(str(exc)) from exc
 
-    usage = response.usage
-    cost = estimate_cost_usd(
-        input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, settings=settings
-    )
+    cost = estimate_cost_usd(input_tokens=result.input_tokens, output_tokens=result.output_tokens, settings=settings)
     await record_spend(redis_client, cost)
 
-    if response.stop_reason == "refusal":
-        category = response.stop_details.category if response.stop_details else None
-        logger.warning("Claude refused enrichment for product_id=%s category=%s", product.id, category)
-        raise EnrichmentRefused(category)
+    if result.refused:
+        logger.warning("AI provider refused enrichment for product_id=%s category=%s", product.id, result.refusal_reason)
+        raise EnrichmentRefused(result.refusal_reason)
 
-    draft = response.parsed_output
+    draft = result.parsed
+    assert isinstance(draft, EnrichmentDraft)
 
     try:
         return EnrichedListing(

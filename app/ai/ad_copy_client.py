@@ -1,22 +1,22 @@
 """
-Day 18: Claude-generated ad headline/body, plus the automatic rewrite
-loop that fires when app.services.ad_copy_filter catches a restricted
-term. Same shape as app/ai/enrichment_client.py -- structured output via
-client.messages.parse, spend checked before and recorded after every
-call against the same shared daily cap in app/ai/spend_tracker.py (ad
-copy generation and product enrichment draw from one total Claude
-spend limit, not separate per-feature caps).
+Day 18: AI-generated ad headline/body, plus the automatic rewrite loop that
+fires when app.services.ad_copy_filter catches a restricted term. Same
+shape as app/ai/enrichment_client.py -- structured output via the
+configured AIProvider (app/integrations/ai/), spend checked before and
+recorded after every call against the same shared daily cap in
+app/ai/spend_tracker.py (ad copy generation and product enrichment draw
+from one total AI spend limit, not separate per-feature caps).
 """
 from __future__ import annotations
 
 import logging
 
-import anthropic
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
 from app.ai.spend_tracker import assert_within_spend_cap, estimate_cost_usd, record_spend
 from app.core.config import Settings
+from app.integrations.ai.base import AIProviderError, get_ai_provider
 from app.models.product import Product
 
 logger = logging.getLogger("ai.ad_copy")
@@ -45,64 +45,57 @@ class AdCopyError(Exception):
 
 
 class AdCopyRefused(AdCopyError):
-    """Claude's safety classifiers declined the request (stop_reason == 'refusal')."""
+    """The AI provider's safety classifiers declined the request."""
 
     def __init__(self, category: str | None):
         self.category = category
-        super().__init__(f"Claude refused the ad copy request (category={category})")
+        super().__init__(f"AI provider refused the ad copy request (category={category})")
 
 
-class ClaudeAdCopyDraft(BaseModel):
+class AdCopyDraft(BaseModel):
     model_config = {"extra": "forbid"}
 
     headline: str = Field(min_length=5, max_length=100)
     body: str = Field(min_length=10, max_length=300)
 
 
-async def _call_claude(
+async def _call_ai_provider(
     *, system_prompt: str, user_prompt: str, redis_client: Redis, settings: Settings
-) -> ClaudeAdCopyDraft:
-    if not settings.anthropic_api_key:
-        raise AdCopyError("ANTHROPIC_API_KEY is not configured")
+) -> AdCopyDraft:
+    if not settings.gemini_api_key:
+        raise AdCopyError("GEMINI_API_KEY is not configured")
 
     await assert_within_spend_cap(redis_client, settings)
 
-    async with anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key) as client:
-        try:
-            response = await client.messages.parse(
-                model=settings.claude_model,
-                max_tokens=500,
-                thinking={"type": "disabled"},
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
-                output_format=ClaudeAdCopyDraft,
-            )
-        except anthropic.RateLimitError as exc:
-            raise AdCopyError(f"Claude rate limited: {exc}") from exc
-        except anthropic.APIConnectionError as exc:
-            raise AdCopyError(f"Claude connection error: {exc}") from exc
-        except anthropic.APIStatusError as exc:
-            raise AdCopyError(f"Claude API error ({exc.status_code}): {exc.message}") from exc
+    provider = get_ai_provider(settings)
+    try:
+        result = await provider.generate_structured(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=AdCopyDraft,
+            max_tokens=500,
+        )
+    except AIProviderError as exc:
+        raise AdCopyError(str(exc)) from exc
 
-    usage = response.usage
-    cost = estimate_cost_usd(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, settings=settings)
+    cost = estimate_cost_usd(input_tokens=result.input_tokens, output_tokens=result.output_tokens, settings=settings)
     await record_spend(redis_client, cost)
 
-    if response.stop_reason == "refusal":
-        category = response.stop_details.category if response.stop_details else None
-        logger.warning("Claude refused ad copy request category=%s", category)
-        raise AdCopyRefused(category)
+    if result.refused:
+        logger.warning("AI provider refused ad copy request category=%s", result.refusal_reason)
+        raise AdCopyRefused(result.refusal_reason)
 
-    return response.parsed_output
+    assert isinstance(result.parsed, AdCopyDraft)
+    return result.parsed
 
 
-async def generate_ad_copy(product: Product, *, redis_client: Redis, settings: Settings) -> ClaudeAdCopyDraft:
+async def generate_ad_copy(product: Product, *, redis_client: Redis, settings: Settings) -> AdCopyDraft:
     user_prompt = (
         f"Product title: {product.title or product.raw_title}\n"
         f"Bullet points: {', '.join(product.bullet_points or [])}\n\n"
         "Write the ad headline and body."
     )
-    return await _call_claude(
+    return await _call_ai_provider(
         system_prompt=GENERATE_SYSTEM_PROMPT, user_prompt=user_prompt, redis_client=redis_client, settings=settings
     )
 
@@ -114,16 +107,16 @@ async def rewrite_ad_copy(
     violated_keyword: str,
     redis_client: Redis,
     settings: Settings,
-) -> ClaudeAdCopyDraft:
+) -> AdCopyDraft:
     user_prompt = (
         f"Previous headline: {previous_headline}\n"
         f"Previous body: {previous_body}\n"
         f"Restricted term found: \"{violated_keyword}\"\n\n"
         "Rewrite the headline and body to remove this term and its meaning."
     )
-    return await _call_claude(
+    return await _call_ai_provider(
         system_prompt=REWRITE_SYSTEM_PROMPT, user_prompt=user_prompt, redis_client=redis_client, settings=settings
     )
 
 
-__all__ = ["AdCopyError", "AdCopyRefused", "ClaudeAdCopyDraft", "generate_ad_copy", "rewrite_ad_copy"]
+__all__ = ["AdCopyError", "AdCopyRefused", "AdCopyDraft", "generate_ad_copy", "rewrite_ad_copy"]

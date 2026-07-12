@@ -26,6 +26,7 @@ from app.models.order import OrderStatus
 from app.models.product import ProductStatus, SupplierSource
 from app.models.whatsapp_message import MessageDirection
 from app.models.guardrail_alert import AlertSeverity
+from app.models.product_attribute import AttributeSource, AttributeWritePath
 from app.repositories import (
     ad_copy_repo,
     blacklist_repo,
@@ -33,6 +34,7 @@ from app.repositories import (
     guardrail_alert_repo,
     order_line_item_repo,
     order_repo,
+    product_attribute_repo,
     product_repo,
     whatsapp_repo,
 )
@@ -1530,9 +1532,9 @@ class TestGuardrailAlertRepo:
     async def test_create_alert_roundtrip(self, db_session):
         entry = await guardrail_alert_repo.create_alert(
             db_session,
-            name="claude_daily_spend_cap",
+            name="ai_daily_spend_cap",
             severity=AlertSeverity.CRITICAL,
-            message="Claude daily spend cap exceeded: $25.00 >= $25.00",
+            message="AI daily spend cap exceeded: $25.00 >= $25.00",
             context={"spend_so_far": "25.00", "cap": "25.00"},
         )
         assert entry.id is not None
@@ -1878,3 +1880,180 @@ class TestWhatsAppRepoDashboardExtension:
 
         after = await whatsapp_repo.count_recent_ai_answered(db_session, since=since)
         assert after - baseline == 1
+
+
+class TestProductAttributeRepo:
+    async def _make_product(self, db_session, source_product_id: str):
+        return await product_repo.upsert_ingested_product(
+            db_session,
+            source_product_id=source_product_id,
+            market=MarketLocale.INTERNATIONAL,
+            category=ProductCategory.HOME,
+            raw_cost=Decimal("5.00"),
+            currency="USD",
+            raw_image_urls=["https://cdn.example.com/a.jpg"],
+            raw_title="Test Product",
+        )
+
+    async def test_save_attribute_value_creates_then_upserts_on_conflict(self, db_session):
+        product = await self._make_product(db_session, "attr-product-1")
+
+        created = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="material",
+            value="Bamboo Wood",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.99,
+            ai_model="gemini-3.5-flash",
+            written_to_shopify=True,
+        )
+        assert created.id is not None
+        assert created.value == "Bamboo Wood"
+
+        updated = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="material",
+            value="100% Bamboo Wood",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.97,
+            ai_model="gemini-3.5-flash",
+            written_to_shopify=True,
+        )
+
+        assert updated.id == created.id  # same row, upserted -- not a duplicate
+        assert updated.value == "100% Bamboo Wood"
+        assert updated.confidence == 0.97
+
+        all_rows = await product_attribute_repo.list_by_product(db_session, product.id)
+        assert len(all_rows) == 1
+
+    async def test_get_by_product_and_key_returns_none_when_absent(self, db_session):
+        product = await self._make_product(db_session, "attr-product-2")
+        assert await product_attribute_repo.get_by_product_and_key(db_session, product_id=product.id, attribute_key="color") is None
+
+    async def test_list_pending_human_review_excludes_written_and_non_flagged_rows(self, db_session):
+        product = await self._make_product(db_session, "attr-product-3")
+
+        pending = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="safety_certifications",
+            value="CE certified",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.93,
+            requires_human_review=True,
+            written_to_shopify=False,
+        )
+        already_written = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="material",
+            value="Bamboo Wood",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.99,
+            written_to_shopify=True,
+            requires_human_review=False,
+        )
+        not_flagged = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="care_instructions",
+            value="Hand wash only",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.6,
+            written_to_shopify=False,
+            requires_human_review=False,
+        )
+
+        pending_rows = await product_attribute_repo.list_pending_human_review(db_session, limit=500)
+        pending_ids = {row.id for row in pending_rows}
+
+        assert pending.id in pending_ids
+        assert already_written.id not in pending_ids
+        assert not_flagged.id not in pending_ids
+
+    async def test_mark_written_to_shopify_clears_review_flag(self, db_session):
+        product = await self._make_product(db_session, "attr-product-4")
+        row = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="color",
+            value="Black",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CATEGORY_METAFIELD,
+            confidence=0.72,
+            requires_human_review=True,
+            written_to_shopify=False,
+        )
+
+        await product_attribute_repo.mark_written_to_shopify(db_session, row)
+
+        assert row.written_to_shopify is True
+        assert row.requires_human_review is False
+
+    async def test_delete_attribute_value_removes_the_row(self, db_session):
+        product = await self._make_product(db_session, "attr-product-5")
+        row = await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="pattern",
+            value="Striped",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.55,
+            requires_human_review=True,
+        )
+
+        await product_attribute_repo.delete_attribute_value(db_session, row)
+
+        assert await product_attribute_repo.get_by_product_and_key(db_session, product_id=product.id, attribute_key="pattern") is None
+
+    async def test_get_quality_stats_reflects_supplier_ai_and_review_counts(self, db_session):
+        product = await self._make_product(db_session, "attr-product-6")
+        baseline = await product_attribute_repo.get_quality_stats(db_session)
+
+        await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="color",
+            value="Red",
+            source=AttributeSource.SUPPLIER,
+            write_path=AttributeWritePath.CATEGORY_METAFIELD,
+            written_to_shopify=True,
+        )
+        await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="material",
+            value="Cotton",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.95,
+            written_to_shopify=True,
+        )
+        await product_attribute_repo.save_attribute_value(
+            db_session,
+            product_id=product.id,
+            attribute_key="safety_certifications",
+            value="CE certified",
+            source=AttributeSource.AI,
+            write_path=AttributeWritePath.CUSTOM_METAFIELD,
+            confidence=0.80,
+            requires_human_review=True,
+            written_to_shopify=False,
+        )
+
+        stats = await product_attribute_repo.get_quality_stats(db_session)
+
+        assert stats["total_attributes"] - baseline["total_attributes"] == 3
+        assert stats["filled_from_supplier"] - baseline["filled_from_supplier"] == 1
+        assert stats["filled_by_ai"] - baseline["filled_by_ai"] == 2
+        assert stats["written_to_shopify"] - baseline["written_to_shopify"] == 2
+        assert stats["pending_human_review"] - baseline["pending_human_review"] == 1

@@ -64,7 +64,7 @@ async def _list_pending() -> None:
 async def _show_product(product_id: int) -> None:
     """
     A reviewer can't meaningfully approve or reject a listing from the
-    one-line `list` summary alone -- this prints everything Claude
+    one-line `list` summary alone -- this prints everything the AI provider
     actually generated (title, bullet points, SEO terms) plus the raw
     source data it was generated from, so a decision is based on the
     real content, not just a title and a category flag.

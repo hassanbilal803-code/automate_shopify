@@ -90,7 +90,7 @@ class Product(TimestampMixin, Base):
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     bullet_points: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     seo_search_terms: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
-    # Module 4 (AI creative -- content extension): Claude-generated SEO
+    # Module 4 (AI creative -- content extension): AI-generated SEO
     # meta fields, per-image alt text, and FAQ content -- same "nullable
     # until Day 8 enrichment runs" reasoning as the three columns above.
     # Pushed to Shopify's own SEO/image/body fields; no image processing
@@ -108,7 +108,7 @@ class Product(TimestampMixin, Base):
 
     # Verbatim supplier/Shopify title + description -- the actual input Day 8
     # enrichment reads from. Everything above (title, bullet_points, ...) is
-    # Claude's *output*; these are the raw material it works from.
+    # the AI provider's *output*; these are the raw material it works from.
     raw_title: Mapped[str] = mapped_column(String(500), default="")
     raw_description: Mapped[str | None] = mapped_column(Text(), nullable=True)
 
@@ -137,3 +137,34 @@ class Product(TimestampMixin, Base):
         SAEnum(SupplierSource, name="supplier_source", values_callable=enum_values),
         default=SupplierSource.PRIMARY,
     )
+
+    # 3D Model Generation Engine: the attached GLB's public URL (from
+    # services/image-to-3d-api) and which source image it was generated
+    # from -- app.tasks.three_d_generation_tasks reads
+    # three_d_model_source_image_url to decide whether a product already
+    # has a model for its *current* best image (skip regeneration) or
+    # whether the image changed since the last generation (regenerate).
+    # All nullable: most rows predate this feature, and a product with
+    # 3D generation disabled/not configured never populates these.
+    three_d_model_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    three_d_model_source_image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    three_d_model_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Video Generation Engine: same shape as the three_d_model_* columns
+    # above, applied to app.tasks.video_generation_tasks -- the attached
+    # product-showcase clip's public URL, which source image it was
+    # generated from (for dedup), and when.
+    product_video_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    product_video_source_image_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    product_video_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # A real, dereferenceable link back to the original supplier/
+    # marketplace listing a discovery-sourced product was found from --
+    # user's explicit ask, found genuinely missing live this session
+    # (WebTrendSearchProvider already captured this per-candidate but
+    # discarded it after hashing it into source_product_id). Nullable:
+    # webhook-sourced (AutoDS) products never had a "discovery" source
+    # URL to begin with, and older discovery-sourced rows predate this
+    # column. Surfaced to Shopify as a real metafield -- see
+    # ShopifyPublisher.create_product's `custom.source_url` metafield.
+    source_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)

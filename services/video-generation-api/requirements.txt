@@ -1,0 +1,27 @@
+# Meaningfully shorter than the sibling image-to-3d-api's requirements
+# -- LTX-Video is pure diffusers/transformers, no custom CUDA kernel
+# compilation (no flash-attn/spconv/kaolin/nvdiffrast equivalent here).
+
+fastapi==0.139.0
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+
+# Pinned to match the CUDA 12.4 runtime base image in the Dockerfile.
+torch==2.4.0
+torchvision==0.19.0
+
+pillow==11.0.0
+numpy==1.26.4
+
+# diffusers' LTX-Video pipelines (LTXPipeline, LTXImageToVideoPipeline)
+# and export_to_video landed in diffusers 0.31 -- pin at or above that.
+diffusers==0.31.0
+transformers==4.46.3
+accelerate==1.1.1
+sentencepiece==0.2.0
+huggingface_hub==0.26.2
+
+# export_to_video's real backend for encoding frames to .mp4.
+imageio==2.36.0
+imageio-ffmpeg==0.5.1

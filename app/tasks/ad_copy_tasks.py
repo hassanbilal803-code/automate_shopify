@@ -1,7 +1,7 @@
 """
 Day 18: Celery task generating ad copy for a newly-published product,
 running it through the restricted-terms compliance filter
-(app.services.ad_copy_filter), and automatically rewriting via Claude up
+(app.services.ad_copy_filter), and automatically rewriting via the AI provider up
 to a bounded number of attempts when a violation is caught. Enqueued from
 app.tasks.product_pipeline right after a product is marked ACTIVE.
 
@@ -17,7 +17,7 @@ import redis.asyncio as redis
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.ai.ad_copy_client import AdCopyError, AdCopyRefused, generate_ad_copy, rewrite_ad_copy
-from app.ai.spend_tracker import ClaudeSpendCapExceeded
+from app.ai.spend_tracker import AISpendCapExceeded
 from app.core.celery_app import celery_app
 from app.core.config import get_settings
 from app.models.ad_copy import AdCopyComplianceStatus
@@ -28,7 +28,7 @@ logger = logging.getLogger("tasks.ad_copy")
 
 # Distinct from the enrichment pipeline's spend-cap countdown only in that
 # it reuses the exact same value -- both wait for the next UTC day's
-# budget to free up, since they draw from the same shared Claude spend cap.
+# budget to free up, since they draw from the same shared AI spend cap.
 SPEND_CAP_RETRY_COUNTDOWN_SECONDS = 3600
 
 
@@ -61,7 +61,7 @@ async def _generate_compliant_ad_copy_async(product_id: int) -> None:
 
                 try:
                     draft = await generate_ad_copy(product, redis_client=redis_client, settings=settings)
-                except ClaudeSpendCapExceeded as exc:
+                except AISpendCapExceeded as exc:
                     raise _TransientAdCopyError(
                         str(exc), countdown=SPEND_CAP_RETRY_COUNTDOWN_SECONDS
                     ) from exc
@@ -85,7 +85,7 @@ async def _generate_compliant_ad_copy_async(product_id: int) -> None:
                             redis_client=redis_client,
                             settings=settings,
                         )
-                    except ClaudeSpendCapExceeded as exc:
+                    except AISpendCapExceeded as exc:
                         raise _TransientAdCopyError(
                             str(exc), countdown=SPEND_CAP_RETRY_COUNTDOWN_SECONDS
                         ) from exc

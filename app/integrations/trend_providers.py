@@ -9,10 +9,18 @@ AliExpress are real third-party APIs, but no verified account exists yet
 to confirm the exact response schema against, so `_parse_candidates`
 below is a documented placeholder, not a guess dressed up as certainty.
 
-Google Trends is different: `pytrends` (an established, actively-
-maintained community library) talks to Google's own public trends UI
-data, not a scrape of arbitrary page HTML -- a real, working
-implementation, not a placeholder.
+Google Trends is different in kind from the placeholder providers above:
+`pytrends` talks to Google's own public trends UI data, not a scrape of
+arbitrary page HTML -- a real implementation, not a guessed schema.
+Currently non-functional for a reason outside this codebase, found live
+this session: Google has deprecated/removed the legacy endpoints
+`trending_searches()` and `realtime_trending_searches()` both depend on
+-- both 404 even on pytrends' latest release (4.9.2, confirmed no newer
+version exists). Not a bug in `GoogleTrendsProvider` to fix by adjusting
+the call; it needs either an upstream pytrends fix (track their repo) or
+a different real trends data source -- not a reason to fall back to
+scraping Google's trends *website* directly, the same ToS line already
+drawn for Amazon Best Sellers below.
 
 TikTok organic trend discovery, Pinterest Trends, and Amazon Best
 Sellers are documented as genuinely blocked, not stubbed with fake data:
@@ -35,14 +43,14 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 
-import anthropic
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
 from app.ai.spend_tracker import assert_within_spend_cap, estimate_cost_usd, record_spend
 from app.core.config import Settings
 from app.core.retry import RetryableError, retry_with_backoff
+from app.integrations.ai.base import AIProviderError, get_ai_provider
 from app.schemas.enrichment import ProductCategory
 
 
@@ -98,6 +106,20 @@ class DiscoveredProductCandidate:
     review_avg_rating: Decimal | None  # 0-5
     estimated_monthly_sales: int | None
     competition_score: Decimal | None  # 0-1, higher = more competitive
+    # A real, dereferenceable link back to wherever this candidate was
+    # actually found (the original supplier/marketplace listing) --
+    # user's explicit ask ("where is the link of original thing how can
+    # i check the original item"), found genuinely missing live this
+    # session: `WebTrendSearchProvider` already captures a real
+    # `source_url` per candidate (see `WebProductTrendCandidate` below)
+    # but was discarding it after hashing it into `source_product_id`,
+    # never actually storing the URL itself anywhere. `None` (this
+    # field's default) for providers with no real per-listing URL to
+    # give -- same "never fabricate" convention as every other optional
+    # field here; a placeholder-schema provider (CJdropshipping/
+    # AliExpress/etc, no verified account yet -- see this module's own
+    # docstring) correctly reports None rather than a guessed URL format.
+    source_url: str | None = None
 
 
 class TrendProvider(ABC):
@@ -849,17 +871,13 @@ class GoogleTrendsProvider(TrendProvider):
         return candidates
 
 
-# Module 1 extension (real internet search for trending products):
-# real generic-REST-shape server tool, no beta header needed. `max_uses`
-# bounds how many searches Claude can run in a single discover() call --
-# a cost lever independent of (and in addition to) the shared Claude
-# daily spend cap every AI feature in this codebase already respects.
-# Read from Settings.product_discovery_web_search_max_uses at call time
-# (see WebTrendSearchProvider._web_search_tool below), not hardcoded here
-# -- same "a live threshold comes from Settings, not a bare default in
-# the orchestration layer" convention as assert_within_spend_cap.
-WEB_SEARCH_TOOL_TYPE = "web_search_20260209"
-WEB_SEARCH_TOOL_NAME = "web_search"
+# Module 1 extension (real internet search for trending products): the
+# configured AIProvider's web-search grounding capability (Gemini's
+# google_search tool; see app/integrations/ai/gemini.py). Unlike the
+# Anthropic-era web_search server tool, Gemini's grounding search count
+# isn't caller-bounded per call -- the shared token-based daily spend cap
+# (assert_within_spend_cap) is the real bound on runaway usage here, same
+# as every other AI feature in this codebase.
 
 WEB_TREND_SEARCH_SYSTEM_PROMPT = """You are a product-trend researcher for a dropshipping ecommerce store.
 
@@ -893,7 +911,7 @@ class WebProductTrendResult(BaseModel):
 
 def _map_category_hint(raw: str | None) -> ProductCategory | None:
     """
-    Claude's `category_hint` is free text (e.g. "Electronics", "home &
+    The AI provider's `category_hint` is free text (e.g. "Electronics", "home &
     kitchen"), not a validated enum value -- best-effort substring match
     against our own category names. Returns None (not OTHER) on no
     match, so the caller's existing `candidate.category_hint or
@@ -911,10 +929,11 @@ def _map_category_hint(raw: str | None) -> ProductCategory | None:
 class WebTrendSearchProvider(TrendProvider):
     """
     Module 1 extension: unlike every other provider in this file, this
-    one doesn't talk to a specific supplier or trends API -- it has
-    Claude search the open internet (the real web_search server tool)
-    for currently trending/viral products worth dropshipping, then
-    extracts a structured candidate list from what it actually found.
+    one doesn't talk to a specific supplier or trends API -- it has the
+    configured AIProvider search the open internet (Gemini's google_search
+    grounding tool; see app/integrations/ai/gemini.py) for currently
+    trending/viral products worth dropshipping, then extracts a
+    structured candidate list from what it actually found.
 
     Same "never fabricate a number you don't have" convention as
     GoogleTrendsProvider: raw_cost is only set when a real price was
@@ -927,37 +946,28 @@ class WebTrendSearchProvider(TrendProvider):
     (unsourceable) Product row, the same safety net Google Trends
     candidates already rely on.
 
-    A real, billed Claude API call (unlike pytrends' free endpoint) --
-    draws from the same shared daily spend cap every other AI feature in
-    this codebase uses (app.ai.spend_tracker), checked before the call
-    and recorded after, so a misbehaving discovery schedule can't run up
-    unbounded Claude spend independent of that existing [CRITICAL] guardrail.
+    A real, billed AI API call (unlike pytrends' free endpoint) -- draws
+    from the same shared daily spend cap every other AI feature in this
+    codebase uses (app.ai.spend_tracker), checked before the call and
+    recorded after, so a misbehaving discovery schedule can't run up
+    unbounded AI spend independent of that existing [CRITICAL] guardrail.
 
     Known limitation, not a silent bug: `estimate_cost_usd` (shared with
-    every other Claude feature here) only prices input/output tokens --
-    it does not add Anthropic's separate per-search web_search tool-use
-    fee, since this codebase has no verified current rate for that fee
-    to plug in without guessing one (the same "never fabricate a number
-    you don't have" reasoning as everywhere else, applied to cost
-    tracking itself). `product_discovery_web_search_max_uses` is the
-    real bound on this specific gap (default 5 searches per discover()
-    call, a few cents at any plausible per-search rate); the shared
-    token-based cap still catches genuinely runaway usage, since
-    injected search results inflate input tokens too.
+    every other AI feature here) only prices input/output tokens -- it
+    does not add any separate per-search grounding tool-use fee, since
+    this codebase has no verified current rate for that fee to plug in
+    without guessing one (the same "never fabricate a number you don't
+    have" reasoning as everywhere else, applied to cost tracking
+    itself). The shared token-based daily cap still catches genuinely
+    runaway usage, since injected search results inflate input tokens
+    too.
     """
 
     def __init__(self, *, settings: Settings, redis_client: Redis):
-        if not settings.anthropic_api_key:
-            raise TrendProviderError("web_trend_search: ANTHROPIC_API_KEY is not configured")
+        if not settings.gemini_api_key:
+            raise TrendProviderError("web_trend_search: GEMINI_API_KEY is not configured")
         self._settings = settings
         self._redis_client = redis_client
-
-    def _web_search_tool(self) -> dict:
-        return {
-            "type": WEB_SEARCH_TOOL_TYPE,
-            "name": WEB_SEARCH_TOOL_NAME,
-            "max_uses": self._settings.product_discovery_web_search_max_uses,
-        }
 
     async def discover(
         self, *, category: ProductCategory | None = None, limit: int = 50
@@ -969,42 +979,28 @@ class WebTrendSearchProvider(TrendProvider):
             user_prompt += f" Focus specifically on the {category.value} category."
         user_prompt += " Then return the structured candidate list of what you found."
 
-        async with anthropic.AsyncAnthropic(api_key=self._settings.anthropic_api_key) as client:
-            try:
-                response = await client.messages.create(
-                    model=self._settings.claude_model,
-                    max_tokens=4096,
-                    thinking={"type": "adaptive"},
-                    system=WEB_TREND_SEARCH_SYSTEM_PROMPT,
-                    tools=[self._web_search_tool()],
-                    output_config={
-                        "format": {"type": "json_schema", "schema": WebProductTrendResult.model_json_schema()}
-                    },
-                    messages=[{"role": "user", "content": user_prompt}],
-                )
-            except anthropic.RateLimitError as exc:
-                raise TrendProviderError(f"web_trend_search: Claude rate limited: {exc}") from exc
-            except anthropic.APIConnectionError as exc:
-                raise TrendProviderError(f"web_trend_search: Claude connection error: {exc}") from exc
-            except anthropic.APIStatusError as exc:
-                raise TrendProviderError(f"web_trend_search: Claude API error ({exc.status_code}): {exc.message}") from exc
+        provider = get_ai_provider(self._settings)
+        try:
+            result = await provider.generate_structured(
+                system_prompt=WEB_TREND_SEARCH_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                response_schema=WebProductTrendResult,
+                max_tokens=4096,
+                enable_web_search=True,
+            )
+        except AIProviderError as exc:
+            raise TrendProviderError(f"web_trend_search: {exc}") from exc
 
-        usage = response.usage
-        cost = estimate_cost_usd(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, settings=self._settings)
+        cost = estimate_cost_usd(
+            input_tokens=result.input_tokens, output_tokens=result.output_tokens, settings=self._settings
+        )
         await record_spend(self._redis_client, cost)
 
-        if response.stop_reason == "refusal":
-            refusal_category = response.stop_details.category if response.stop_details else None
-            raise TrendProviderError(f"web_trend_search: Claude refused the request (category={refusal_category})")
+        if result.refused:
+            raise TrendProviderError(f"web_trend_search: AI provider refused the request (category={result.refusal_reason})")
 
-        text_block = next((block for block in response.content if block.type == "text"), None)
-        if text_block is None:
-            raise TrendProviderError("web_trend_search: no text block in Claude's response")
-
-        try:
-            parsed = WebProductTrendResult.model_validate_json(text_block.text)
-        except (ValidationError, ValueError) as exc:
-            raise TrendProviderError(f"web_trend_search: malformed structured output: {exc}") from exc
+        parsed = result.parsed
+        assert isinstance(parsed, WebProductTrendResult)
 
         candidates = []
         for item in parsed.candidates[:limit]:
@@ -1028,6 +1024,7 @@ class WebTrendSearchProvider(TrendProvider):
                     review_avg_rating=None,
                     estimated_monthly_sales=None,
                     competition_score=None,
+                    source_url=item.source_url,
                 )
             )
         return candidates

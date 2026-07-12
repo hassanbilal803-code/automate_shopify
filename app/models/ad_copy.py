@@ -30,7 +30,7 @@ class AdCopy(TimestampMixin, Base):
     compliance_status: Mapped[AdCopyComplianceStatus] = mapped_column(
         SAEnum(AdCopyComplianceStatus, name="ad_copy_compliance_status", values_callable=enum_values)
     )
-    # How many Claude rewrite attempts it took to reach compliance (0 if
+    # How many AI-provider rewrite attempts it took to reach compliance (0 if
     # the first draft already passed) -- capped by
     # settings.ad_copy_max_rewrite_attempts in the orchestration task.
     rewrite_attempts: Mapped[int] = mapped_column(default=0)

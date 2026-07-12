@@ -181,7 +181,7 @@ def is_rejected(
     if the candidate should proceed. This is *not* a substitute for the
     existing Day 9 quality filter or Day 8 regulated-category review --
     those still run unchanged on anything that passes this gate; this
-    only stops obviously-wrong candidates before a Claude enrichment
+    only stops obviously-wrong candidates before an AI enrichment
     call is ever spent on them.
     """
     combined_text = f"{candidate.title} {candidate.description or ''}"

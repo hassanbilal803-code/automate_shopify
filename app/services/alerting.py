@@ -43,7 +43,7 @@ async def record_guardrail_alert(
     """
     Call this at the exact point a guardrail in app/services/guardrails.py
     trips, not after the fact -- `name` should be a short, stable,
-    machine-readable identifier (e.g. "claude_daily_spend_cap"), not a
+    machine-readable identifier (e.g. "ai_daily_spend_cap"), not a
     restatement of `message`, so a future dashboard/alert router can
     group on it reliably. Extra keyword arguments become the alert's
     structured `context` (e.g. spend_so_far=..., cap=...).

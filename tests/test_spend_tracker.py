@@ -3,7 +3,7 @@ from decimal import Decimal
 import pytest
 
 from app.ai.spend_tracker import (
-    ClaudeSpendCapExceeded,
+    AISpendCapExceeded,
     assert_within_spend_cap,
     estimate_cost_usd,
     get_today_spend,
@@ -35,9 +35,9 @@ def _settings(**overrides) -> Settings:
     defaults = dict(
         DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
         REDIS_URL="redis://localhost:6379/0",
-        CLAUDE_DAILY_SPEND_CAP_USD=10.0,
-        CLAUDE_INPUT_PRICE_PER_MTOK_USD=3.0,
-        CLAUDE_OUTPUT_PRICE_PER_MTOK_USD=15.0,
+        AI_DAILY_SPEND_CAP_USD=10.0,
+        AI_INPUT_PRICE_PER_MTOK_USD=3.0,
+        AI_OUTPUT_PRICE_PER_MTOK_USD=15.0,
     )
     defaults.update(overrides)
     return Settings(**defaults)
@@ -64,14 +64,14 @@ class TestSpendCap:
     async def test_spend_under_cap_passes(self):
         redis_client = _FakeRedis()
         await record_spend(redis_client, Decimal("5"))
-        await assert_within_spend_cap(redis_client, _settings(CLAUDE_DAILY_SPEND_CAP_USD=10.0))
+        await assert_within_spend_cap(redis_client, _settings(AI_DAILY_SPEND_CAP_USD=10.0))
 
     @pytest.mark.asyncio
     async def test_spend_at_or_over_cap_raises(self):
         redis_client = _FakeRedis()
         await record_spend(redis_client, Decimal("10"))
-        with pytest.raises(ClaudeSpendCapExceeded):
-            await assert_within_spend_cap(redis_client, _settings(CLAUDE_DAILY_SPEND_CAP_USD=10.0))
+        with pytest.raises(AISpendCapExceeded):
+            await assert_within_spend_cap(redis_client, _settings(AI_DAILY_SPEND_CAP_USD=10.0))
 
     @pytest.mark.asyncio
     async def test_spend_cap_breach_emits_critical_guardrail_alert(self, caplog):
@@ -81,12 +81,12 @@ class TestSpendCap:
         await record_spend(redis_client, Decimal("10"))
 
         with caplog.at_level(logging.WARNING, logger="guardrails.alerting"):
-            with pytest.raises(ClaudeSpendCapExceeded):
-                await assert_within_spend_cap(redis_client, _settings(CLAUDE_DAILY_SPEND_CAP_USD=10.0))
+            with pytest.raises(AISpendCapExceeded):
+                await assert_within_spend_cap(redis_client, _settings(AI_DAILY_SPEND_CAP_USD=10.0))
 
         assert len(caplog.records) == 1
         assert caplog.records[0].levelno == logging.CRITICAL
-        assert "claude_daily_spend_cap" in caplog.records[0].message
+        assert "ai_daily_spend_cap" in caplog.records[0].message
 
     @pytest.mark.asyncio
     async def test_record_spend_accumulates(self):

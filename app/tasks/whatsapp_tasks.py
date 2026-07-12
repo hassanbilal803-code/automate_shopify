@@ -90,7 +90,7 @@ def send_order_confirmation_template(self, order_id: int) -> None:
     except WhatsAppClientError as exc:
         # Covers both transient failures (rate limit, 5xx) and "not
         # configured yet" (BLOCKED-ON-HUMAN #9) -- same philosophy as the
-        # Claude enrichment client: retry rather than silently drop, so a
+        # AI enrichment client: retry rather than silently drop, so a
         # human plugging in real credentials later doesn't require replaying
         # lost work, but don't retry forever (bounded by max_retries).
         raise self.retry(exc=exc)

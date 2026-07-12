@@ -7,7 +7,7 @@ Distinct from Day 18's ad-copy filter (app/services/ad_copy_filter.py)
 guards the far more direct risk of an AI reply unilaterally committing
 the business to something over a live customer conversation (a refund,
 a discount, a guarantee, a legal claim) that app.ai.conversation_client's
-system prompt already tells Claude never to promise, but a keyword
+system prompt already tells the AI provider never to promise, but a keyword
 safety net catches it if the model slips anyway -- same "prompt
 instructions are not enforcement, a check is" philosophy as every other
 compliance gate in this codebase. Shares the same word-boundary-safe

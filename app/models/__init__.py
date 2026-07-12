@@ -10,6 +10,7 @@ from app.models.guardrail_alert import AlertSeverity, GuardrailAlert
 from app.models.order import Order, OrderStatus
 from app.models.order_line_item import OrderLineItem
 from app.models.product import Product, ProductStatus, SupplierSource
+from app.models.product_attribute import AttributeSource, AttributeWritePath, ProductAttributeValue
 from app.models.whatsapp_message import MessageDirection, WhatsAppMessageLog
 
 __all__ = [
@@ -27,4 +28,7 @@ __all__ = [
     "AdCopyComplianceStatus",
     "GuardrailAlert",
     "AlertSeverity",
+    "ProductAttributeValue",
+    "AttributeSource",
+    "AttributeWritePath",
 ]

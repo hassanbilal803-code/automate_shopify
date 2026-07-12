@@ -1,16 +1,16 @@
 from decimal import Decimal
-from types import SimpleNamespace
 
 import pytest
 
 from app.ai.enrichment_client import (
-    ClaudeEnrichmentDraft,
+    EnrichmentDraft,
     EnrichmentRefused,
     EnrichmentValidationError,
     enrich_product,
 )
-from app.ai.spend_tracker import ClaudeSpendCapExceeded, record_spend
+from app.ai.spend_tracker import AISpendCapExceeded, record_spend
 from app.core.config import Settings
+from app.integrations.ai.base import AIGenerationResult
 from app.models.product import Product, ProductStatus
 from app.schemas.enrichment import MarketLocale, ProductCategory
 
@@ -32,36 +32,25 @@ class _FakeRedis:
         pass
 
 
-class _FakeMessages:
-    def __init__(self, response=None, exc=None):
-        self._response = response
+class _FakeAIProvider:
+    def __init__(self, *, result=None, exc=None):
+        self._result = result
         self._exc = exc
 
-    async def parse(self, **kwargs):
+    async def generate_structured(self, **kwargs):
         if self._exc is not None:
             raise self._exc
-        return self._response
-
-
-class _FakeAsyncAnthropic:
-    def __init__(self, response=None, exc=None, **kwargs):
-        self.messages = _FakeMessages(response=response, exc=exc)
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc_info):
-        return False
+        return self._result
 
 
 def _settings(**overrides) -> Settings:
     defaults = dict(
         DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
         REDIS_URL="redis://localhost:6379/0",
-        ANTHROPIC_API_KEY="test-key",
-        CLAUDE_DAILY_SPEND_CAP_USD=25.0,
-        CLAUDE_INPUT_PRICE_PER_MTOK_USD=3.0,
-        CLAUDE_OUTPUT_PRICE_PER_MTOK_USD=15.0,
+        GEMINI_API_KEY="test-key",
+        AI_DAILY_SPEND_CAP_USD=25.0,
+        AI_INPUT_PRICE_PER_MTOK_USD=3.0,
+        AI_OUTPUT_PRICE_PER_MTOK_USD=15.0,
     )
     defaults.update(overrides)
     return Settings(**defaults)
@@ -96,25 +85,22 @@ def _creative_fields() -> dict:
     )
 
 
-def _response(draft: ClaudeEnrichmentDraft, *, stop_reason="end_turn", stop_details=None):
-    return SimpleNamespace(
-        parsed_output=draft,
-        stop_reason=stop_reason,
-        stop_details=stop_details,
-        usage=SimpleNamespace(input_tokens=200, output_tokens=100),
+def _result(draft: EnrichmentDraft | None, *, refused=False, refusal_reason=None) -> AIGenerationResult:
+    return AIGenerationResult(
+        parsed=draft, input_tokens=200, output_tokens=100, refused=refused, refusal_reason=refusal_reason
     )
 
 
 @pytest.mark.asyncio
 async def test_happy_path_returns_enriched_listing(monkeypatch):
-    draft = ClaudeEnrichmentDraft(
+    draft = EnrichmentDraft(
         title="Fast Wireless Charging Pad 15W",
         bullet_points=["Charges in under 2 hours", "Universal Qi compatibility", "Compact travel design"],
         seo_search_terms=["wireless charger", "qi charger", "fast charging pad"],
         **_creative_fields(),
     )
-    fake_client = _FakeAsyncAnthropic(response=_response(draft))
-    monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+    fake_provider = _FakeAIProvider(result=_result(draft))
+    monkeypatch.setattr("app.ai.enrichment_client.get_ai_provider", lambda settings: fake_provider)
 
     redis_client = _FakeRedis()
     listing = await enrich_product(_product(), redis_client=redis_client, settings=_settings())
@@ -129,49 +115,41 @@ async def test_happy_path_returns_enriched_listing(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_refusal_raises_enrichment_refused(monkeypatch):
-    draft = ClaudeEnrichmentDraft(
-        title="placeholder title text",
-        bullet_points=["a bullet", "another bullet", "third bullet"],
-        seo_search_terms=["term one", "term two", "term three"],
-        **_creative_fields(),
-    )
-    fake_client = _FakeAsyncAnthropic(
-        response=_response(draft, stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"))
-    )
-    monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+    fake_provider = _FakeAIProvider(result=_result(None, refused=True, refusal_reason="SAFETY"))
+    monkeypatch.setattr("app.ai.enrichment_client.get_ai_provider", lambda settings: fake_provider)
 
     with pytest.raises(EnrichmentRefused) as exc_info:
         await enrich_product(_product(), redis_client=_FakeRedis(), settings=_settings())
-    assert exc_info.value.category == "cyber"
+    assert exc_info.value.category == "SAFETY"
 
 
 @pytest.mark.asyncio
 async def test_duplicate_bullets_fail_revalidation(monkeypatch):
-    draft = ClaudeEnrichmentDraft(
+    draft = EnrichmentDraft(
         title="Fast Wireless Charging Pad 15W",
         bullet_points=["same bullet text", "same bullet text", "third bullet text"],
         seo_search_terms=["term one", "term two", "term three"],
         **_creative_fields(),
     )
-    fake_client = _FakeAsyncAnthropic(response=_response(draft))
-    monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+    fake_provider = _FakeAIProvider(result=_result(draft))
+    monkeypatch.setattr("app.ai.enrichment_client.get_ai_provider", lambda settings: fake_provider)
 
     with pytest.raises(EnrichmentValidationError):
         await enrich_product(_product(), redis_client=_FakeRedis(), settings=_settings())
 
 
 @pytest.mark.asyncio
-async def test_spend_cap_exceeded_short_circuits_before_calling_claude(monkeypatch):
-    def _boom(**kw):
-        raise AssertionError("should not construct an Anthropic client once the spend cap is hit")
+async def test_spend_cap_exceeded_short_circuits_before_calling_provider(monkeypatch):
+    def _boom(settings):
+        raise AssertionError("should not construct an AI provider once the spend cap is hit")
 
-    monkeypatch.setattr("app.ai.enrichment_client.anthropic.AsyncAnthropic", _boom)
+    monkeypatch.setattr("app.ai.enrichment_client.get_ai_provider", _boom)
 
     redis_client = _FakeRedis()
-    settings = _settings(CLAUDE_DAILY_SPEND_CAP_USD=1.0)
+    settings = _settings(AI_DAILY_SPEND_CAP_USD=1.0)
     await record_spend(redis_client, Decimal("1.0"))
 
-    with pytest.raises(ClaudeSpendCapExceeded):
+    with pytest.raises(AISpendCapExceeded):
         await enrich_product(_product(), redis_client=redis_client, settings=settings)
 
 
@@ -179,6 +157,6 @@ async def test_spend_cap_exceeded_short_circuits_before_calling_claude(monkeypat
 async def test_missing_api_key_raises_before_any_call():
     from app.ai.enrichment_client import EnrichmentError
 
-    settings = _settings(ANTHROPIC_API_KEY=None)
+    settings = _settings(GEMINI_API_KEY=None)
     with pytest.raises(EnrichmentError):
         await enrich_product(_product(), redis_client=_FakeRedis(), settings=settings)

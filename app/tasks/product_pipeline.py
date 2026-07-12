@@ -24,9 +24,10 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.ai.enrichment_client import EnrichmentError, EnrichmentRefused, EnrichmentValidationError, enrich_product
-from app.ai.spend_tracker import ClaudeSpendCapExceeded
+from app.ai.spend_tracker import AISpendCapExceeded
 from app.core.celery_app import celery_app
 from app.core.config import Settings, get_settings
+from app.integrations.image_generation import ImageGenerationError, get_image_provider
 from app.integrations.shopify_admin import ShopifyAdminError, ShopifyPublisher
 from app.models.product import Product, ProductStatus
 from app.repositories import product_repo
@@ -73,8 +74,8 @@ async def _quality_price_review_and_publish(
     (title/bullet_points/seo_search_terms/requires_full_review, all
     written by apply_enrichment) rather than taking a separately-parsed
     EnrichedListing -- this is what lets scripts/approve_reviewed_product.py
-    resume a previously-held product from here without re-calling Claude
-    (the product's already enriched; re-enriching would cost real Claude
+    resume a previously-held product from here without re-calling the AI provider
+    (the product's already enriched; re-enriching would cost real AI
     spend for no reason and could even produce a *different* draft than
     what the human actually reviewed).
 
@@ -85,8 +86,45 @@ async def _quality_price_review_and_publish(
     parameter is needed; the same gate logic naturally lets a reviewed
     product through.
     """
+    # User's explicit ask: real professional product photos instead of
+    # whatever (often missing/low-quality/irrelevant) image(s) a
+    # discovery source itself reported -- computed here, before the
+    # quality filter, not at the create_product call site further down,
+    # specifically so a discovery candidate with *no* source image isn't
+    # auto-deleted for missing images when a real photo is one generation
+    # call away. Only for needs_shopify_product_creation (discovery)
+    # products -- publish_product's AutoDS-imported products already have
+    # real photos AutoDS uploaded directly to Shopify, which this app
+    # never even sees the URLs for, so there's nothing to generate around
+    # there. Best-effort only -- a generation hiccup must never turn into
+    # a bad quality-filter deletion or a blocked publish, so this falls
+    # back to the source's own images (or none, same as before this
+    # existed) on any failure.
+    image_urls = product.raw_image_urls
+    image_alt_texts = product.image_alt_texts
+    if product.needs_shopify_product_creation:
+        image_provider = get_image_provider(settings)
+        if image_provider is not None:
+            try:
+                image_urls = await image_provider.generate_image_urls(
+                    product_title=product.title or product.raw_title,
+                    count=settings.product_image_generation_count,
+                )
+                # The enrichment-written alt texts describe the
+                # *original* source images (e.g. "front view") -- they
+                # don't correspond to these newly-generated ones, so
+                # every generated image gets the same simple, accurate
+                # caption instead of a stale or misaligned one.
+                image_alt_texts = [product.title or product.raw_title] * len(image_urls)
+            except ImageGenerationError as exc:
+                logger.warning(
+                    "product_id=%s image generation failed, falling back to source images: %s",
+                    product_id,
+                    exc,
+                )
+
     quality = check_listing_quality(
-        image_urls=product.raw_image_urls,
+        image_urls=image_urls,
         title=product.title,
         bullet_points=product.bullet_points,
     )
@@ -132,6 +170,20 @@ async def _quality_price_review_and_publish(
         logger.info("product_id=%s sampled for human review (non-regulated)", product_id)
         return
 
+    # Real inventory tracking, found missing live this session (a user
+    # screenshot showed a real published product's variant with
+    # "Inventory not tracked"). A real per-product supplier count only
+    # exists once the Day 11 sync daemon has run at least once for this
+    # product -- a brand-new product falls back to the named,
+    # env-overridable placeholder quantity (see
+    # Settings.inventory_default_initial_quantity's own docstring for
+    # why CONTINUE inventory policy makes that safe).
+    inventory_quantity = (
+        product.supplier_stock_quantity
+        if product.supplier_stock_quantity is not None
+        else settings.inventory_default_initial_quantity
+    )
+
     try:
         publisher = ShopifyPublisher(settings, redis_client=redis_client)
         if product.needs_shopify_product_creation:
@@ -141,17 +193,22 @@ async def _quality_price_review_and_publish(
             # where product.source_product_id already *is* a real
             # Shopify product ID. create_product makes a brand-new one;
             # publish_product (the `else` below) only ever updates an
-            # existing one.
+            # existing one. `image_urls`/`image_alt_texts` were already
+            # computed above, before the quality filter ran.
             shopify_product_id = await publisher.create_product(
                 title=product.title,
                 bullet_points=product.bullet_points,
                 seo_search_terms=product.seo_search_terms,
                 listed_price=listed_price,
-                image_urls=product.raw_image_urls,
+                cost=product.raw_cost,
+                category=product.category,
+                image_urls=image_urls,
                 meta_title=product.meta_title,
                 meta_description=product.meta_description,
-                image_alt_texts=product.image_alt_texts,
+                image_alt_texts=image_alt_texts,
                 faqs=product.faqs,
+                inventory_quantity=inventory_quantity,
+                source_url=product.source_url,
             )
         else:
             shopify_product_id = await publisher.publish_product(
@@ -160,10 +217,13 @@ async def _quality_price_review_and_publish(
                 bullet_points=product.bullet_points,
                 seo_search_terms=product.seo_search_terms,
                 listed_price=listed_price,
+                cost=product.raw_cost,
+                category=product.category,
                 meta_title=product.meta_title,
                 meta_description=product.meta_description,
-                image_alt_texts=product.image_alt_texts,
+                image_alt_texts=image_alt_texts,
                 faqs=product.faqs,
+                inventory_quantity=inventory_quantity,
             )
     except ShopifyAdminError as exc:
         await product_repo.mark_enrichment_failed(session, product, error=f"publish failed: {exc}")
@@ -180,6 +240,50 @@ async def _quality_price_review_and_publish(
 
     generate_ad_copy_for_product.delay(product.id)
 
+    # 3D Model Generation Engine: enqueued unconditionally when a product
+    # has at least one image -- same "always enqueue, let the task decide
+    # whether it should really do anything" pattern as ad copy above.
+    # Runs fully async (Celery), so a slow/queued GPU generation never
+    # blocks publishing itself. `image_urls[0]` is this pipeline's own
+    # notion of "the best available image": the AI-generated professional
+    # photo when one was generated above (discovery products), otherwise
+    # the source's first real photo -- see this function's own docstring
+    # for why generation runs before the quality filter, which is what
+    # guarantees `image_urls` reflects the actual chosen best image by
+    # the time we get here. The `if image_urls` guard below is
+    # defensive, not something the normal pipeline can actually hit:
+    # check_listing_quality (see quality.passed above) already requires
+    # at least one non-empty image URL to reach this point at all.
+    if image_urls:
+        from app.tasks.three_d_generation_tasks import generate_three_d_model_for_product
+
+        generate_three_d_model_for_product.delay(product.id, source_image_url=image_urls[0])
+
+        # Video Generation Engine: same "always enqueue, let the task
+        # decide" pattern, running alongside (not instead of) 3D
+        # generation -- both are independent Celery tasks. Unlike 3D
+        # generation (which only ever anchors on one image),
+        # SlideshowVideoProvider (the default, zero-GPU provider) uses
+        # up to several images for an actual image-1 -> image-2 ->
+        # image-3 slideshow -- the full `image_urls` list is passed
+        # through, and the provider itself caps how many it actually
+        # uses (VIDEO_SLIDESHOW_MAX_IMAGES).
+        from app.tasks.video_generation_tasks import generate_product_video_for_product
+
+        generate_product_video_for_product.delay(
+            product.id, source_image_urls=image_urls, product_title=product.title or product.raw_title
+        )
+
+    # AI-Powered Shopify Category Metafields: same "always enqueue,
+    # runs fully in the background" pattern as 3D/video above -- fills
+    # Color/Pattern/Material/etc. via app/tasks/attribute_inference_tasks.py.
+    # Never gates publish (the user's explicit ask -- the product is
+    # already live by the time this runs); a low-confidence attribute
+    # just sits in the review queue as supplementary catch-up enrichment.
+    from app.tasks.attribute_inference_tasks import infer_product_attributes_for_product
+
+    infer_product_attributes_for_product.delay(product.id)
+
 
 async def _run_pipeline(
     session: AsyncSession, product_id: int, *, settings: Settings, redis_client: Redis
@@ -193,7 +297,7 @@ async def _run_pipeline(
         # Idempotency guard, same shape as courier_tasks._generate_waybill_async's
         # `waybill_number is not None` check: a duplicate enqueue for a
         # product that's already been fully processed (or is mid-flight
-        # under a different task message) must not re-call Claude and
+        # under a different task message) must not re-call the AI provider and
         # re-run publish. Found necessary once this session's Day 7
         # requeue-stale-enrichment sweep was added -- a product still
         # sitting unstarted in a worker backlog for longer than the
@@ -215,7 +319,7 @@ async def _run_pipeline(
 
     try:
         enriched = await enrich_product(product, redis_client=redis_client, settings=settings)
-    except ClaudeSpendCapExceeded as exc:
+    except AISpendCapExceeded as exc:
         raise _TransientPipelineError(str(exc), countdown=SPEND_CAP_RETRY_COUNTDOWN_SECONDS) from exc
     except (EnrichmentRefused, EnrichmentValidationError) as exc:
         await product_repo.mark_enrichment_failed(session, product, error=str(exc))
@@ -251,7 +355,7 @@ async def resume_reviewed_product_async(product_id: int) -> str:
     (a rare, manually-triggered action, same reasoning as
     scripts/process_data_subject_request.py). Sets `reviewed_at`, then
     re-enters the pipeline from *after* enrichment, since the product
-    was already enriched before being held -- never re-calls Claude.
+    was already enriched before being held -- never re-calls the AI provider.
 
     Returns a short human-readable status string for the CLI to print.
     """
@@ -296,7 +400,7 @@ async def reject_reviewed_product_async(product_id: int, *, reason: str) -> str:
     product_repo.mark_deleted (already built, already tested) rather
     than inventing a new terminal state -- a rejected listing and a
     quality-filter-deleted one both mean the same thing operationally:
-    this product never goes live. No Shopify/Redis/Claude involvement
+    this product never goes live. No Shopify/Redis/AI-provider involvement
     needed for this one, unlike the approve path.
     """
     settings = get_settings()

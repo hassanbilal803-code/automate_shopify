@@ -271,7 +271,7 @@ def test_failed_jobs_subcommand_prints_all_four_counts(monkeypatch, capsys):
 def test_ai_usage_subcommand_prints_spend_vs_cap(monkeypatch, capsys):
     class _FakeSettings:
         redis_url = "redis://localhost:6379/0"
-        claude_daily_spend_cap_usd = 25.0
+        ai_daily_spend_cap_usd = 25.0
 
     class _FakeRedisClient:
         async def get(self, key):

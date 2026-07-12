@@ -1,6 +1,6 @@
 """
 Module 7 extension (AI conversation responder): Celery task attempting a
-Claude-generated reply to an inbound WhatsApp message the deterministic
+AI-generated reply to an inbound WhatsApp message the deterministic
 state machine (app.services.whatsapp_state_machine) routed to a human
 because it wasn't a clear confirm/cancel. Enqueued from
 app.webhooks.whatsapp._enqueue_conversation_reply_task, right after the
@@ -8,7 +8,7 @@ inbound message is durably logged with `routed_to_human=True`.
 
 Deliberately has no rewrite loop (unlike Day 18's ad copy task): the
 Day 14 human-review queue is *already* the fallback for this entire
-feature, so any failure here (refused, errored, Claude wasn't confident,
+feature, so any failure here (refused, errored, the AI provider wasn't confident,
 or the reply tripped the compliance filter) just falls through to that
 pre-existing queue exactly as if this feature never ran, rather than
 retrying to avoid delaying the customer further. `routed_to_human` was
@@ -29,7 +29,7 @@ import redis.asyncio as redis
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.ai.conversation_client import ConversationError, ConversationRefused, generate_conversation_reply
-from app.ai.spend_tracker import ClaudeSpendCapExceeded
+from app.ai.spend_tracker import AISpendCapExceeded
 from app.core.celery_app import celery_app
 from app.core.config import get_settings
 from app.integrations.whatsapp_client import WhatsAppClient, WhatsAppClientError
@@ -119,7 +119,7 @@ async def _generate_conversation_reply_async(order_id: int, message_log_id: int,
                         redis_client=redis_client,
                         settings=settings,
                     )
-                except ClaudeSpendCapExceeded as exc:
+                except AISpendCapExceeded as exc:
                     logger.info("order_id=%s conversation reply skipped: %s", order_id, exc)
                     return
                 except ConversationRefused as exc:
@@ -130,7 +130,7 @@ async def _generate_conversation_reply_async(order_id: int, message_log_id: int,
                     return
 
                 if not draft.can_answer_confidently:
-                    logger.info("order_id=%s Claude was not confident -- leaving routed to human", order_id)
+                    logger.info("order_id=%s AI provider was not confident -- leaving routed to human", order_id)
                     return
 
                 compliance = check_conversation_reply_compliance(reply=draft.reply)

@@ -17,9 +17,9 @@ from app.services.alerting import record_guardrail_alert
 async def test_critical_alert_logs_at_critical_level(caplog):
     with caplog.at_level(logging.WARNING, logger="guardrails.alerting"):
         await record_guardrail_alert(
-            name="claude_daily_spend_cap",
+            name="ai_daily_spend_cap",
             severity=AlertSeverity.CRITICAL,
-            message="Claude daily spend cap exceeded",
+            message="AI daily spend cap exceeded",
             spend_so_far="25.00",
             cap="25.00",
         )
@@ -27,7 +27,7 @@ async def test_critical_alert_logs_at_critical_level(caplog):
     assert len(caplog.records) == 1
     record = caplog.records[0]
     assert record.levelno == logging.CRITICAL
-    assert "claude_daily_spend_cap" in record.message
+    assert "ai_daily_spend_cap" in record.message
     assert "critical" in record.message
 
 
@@ -59,7 +59,7 @@ async def test_no_session_does_not_persist(monkeypatch):
     monkeypatch.setattr(alerting_module.guardrail_alert_repo, "create_alert", fake_create_alert)
 
     await record_guardrail_alert(
-        name="claude_daily_spend_cap",
+        name="ai_daily_spend_cap",
         severity=AlertSeverity.CRITICAL,
         message="cap exceeded",
     )

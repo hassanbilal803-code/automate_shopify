@@ -19,7 +19,7 @@ Same fresh-engine-per-task pattern as every other Celery task in this
 codebase -- see app.tasks.product_pipeline's module docstring for why.
 A Redis client is created alongside the DB engine (unlike Module 1's
 original providers, which needed no Redis) specifically for
-WebTrendSearchProvider's shared Claude daily spend-cap check.
+WebTrendSearchProvider's shared AI daily spend-cap check.
 """
 from __future__ import annotations
 
@@ -112,12 +112,20 @@ def _build_providers(settings: Settings, redis_client: Redis) -> dict[str, Trend
         )
     if settings.product_discovery_enable_google_trends:
         providers["google_trends"] = GoogleTrendsProvider()
-    if settings.product_discovery_enable_web_search and settings.anthropic_api_key:
+    if settings.product_discovery_enable_web_search and settings.gemini_api_key:
         providers["web_trend_search"] = WebTrendSearchProvider(settings=settings, redis_client=redis_client)
     return providers
 
 
-async def _discover_trending_products_async() -> dict[str, int]:
+async def _discover_trending_products_async(*, max_new_products: int | None = None) -> dict[str, int]:
+    """
+    `max_new_products` overrides `Settings.product_discovery_max_new_products_per_run`
+    for this one run only -- `None` (every existing caller, including the
+    Celery-beat-scheduled `discover_trending_products` task below) keeps
+    today's behavior exactly. Real caller: `scripts/discover_products.py`,
+    which asks a human how many trending products they want this specific
+    run to find, rather than only ever using the one fixed default.
+    """
     settings = get_settings()
     engine = create_async_engine(settings.database_url, pool_pre_ping=True)
     redis_client = redis.from_url(settings.redis_url, decode_responses=True)
@@ -180,7 +188,12 @@ async def _discover_trending_products_async() -> dict[str, int]:
                             scored_candidates.append(ScoredCandidate(provider_name=name, candidate=candidate, score=score))
 
                     deduped = select_cheapest_across_providers(scored_candidates)
-                    winners = rank_and_cap(deduped, max_count=settings.product_discovery_max_new_products_per_run)
+                    effective_max = (
+                        max_new_products
+                        if max_new_products is not None
+                        else settings.product_discovery_max_new_products_per_run
+                    )
+                    winners = rank_and_cap(deduped, max_count=effective_max)
 
                     for winner in winners:
                         name = winner.provider_name
@@ -196,6 +209,7 @@ async def _discover_trending_products_async() -> dict[str, int]:
                             raw_title=candidate.title,
                             raw_description=candidate.description,
                             origin=f"discovery:{name}",
+                            source_url=candidate.source_url,
                         )
                         accepted_counts[name] += 1
                         logger.info(

@@ -65,11 +65,11 @@ class _FakeSettings:
     cny_to_usd_rate = 0.14
     product_discovery_enable_google_trends = False
     product_discovery_enable_web_search = False
-    anthropic_api_key = None
-    claude_model = "claude-opus-4-8"
-    claude_daily_spend_cap_usd = 25.0
-    claude_input_price_per_mtok_usd = 3.0
-    claude_output_price_per_mtok_usd = 15.0
+    gemini_api_key = None
+    gemini_model = "gemini-2.5-flash"
+    ai_daily_spend_cap_usd = 25.0
+    ai_input_price_per_mtok_usd = 3.0
+    ai_output_price_per_mtok_usd = 15.0
     product_discovery_min_score = 60.0
     product_discovery_min_supplier_rating = 3.0
     product_discovery_max_shipping_days = 45
@@ -169,6 +169,32 @@ def test_accepted_candidate_creates_product_and_enqueues_pipeline(monkeypatch, _
     assert len(_wire_common["enqueued"]) == 1
 
 
+def test_candidate_source_url_is_passed_through_to_create_discovered_product(monkeypatch, _wire_common):
+    """
+    Real link back to the original listing (user's explicit ask) -- must
+    survive from the provider's candidate all the way to the repository
+    call, not get dropped along the way.
+    """
+    _wire_cj_provider(
+        monkeypatch, candidates=[_candidate(source_url="https://cjdropshipping.com/product/CJ1.html")]
+    )
+
+    asyncio.run(tasks_module._discover_trending_products_async())
+
+    created = _wire_common["created"][0]
+    assert created["source_url"] == "https://cjdropshipping.com/product/CJ1.html"
+
+
+def test_candidate_without_source_url_passes_none_through(monkeypatch, _wire_common):
+    """Most providers still genuinely have no per-listing URL (documented placeholder schemas) -- None, not omitted."""
+    _wire_cj_provider(monkeypatch, candidates=[_candidate()])
+
+    asyncio.run(tasks_module._discover_trending_products_async())
+
+    created = _wire_common["created"][0]
+    assert created["source_url"] is None
+
+
 def test_rejected_candidate_is_not_created(monkeypatch, _wire_common):
     _wire_cj_provider(monkeypatch, candidates=[_candidate(title="Replica Designer Watch")])
 
@@ -258,7 +284,7 @@ class TestBuildProviders:
             cjdropshipping_api_base_url = None
             cjdropshipping_api_key = None
             product_discovery_enable_web_search = True
-            anthropic_api_key = None
+            gemini_api_key = None
 
         providers = tasks_module._build_providers(_EnabledNoKeySettings(), _FakeRedisClient())
         assert "web_trend_search" not in providers  # enabled but no API key -- still excluded
@@ -267,7 +293,7 @@ class TestBuildProviders:
             cjdropshipping_api_base_url = None
             cjdropshipping_api_key = None
             product_discovery_enable_web_search = True
-            anthropic_api_key = "test-key"
+            gemini_api_key = "test-key"
 
         providers = tasks_module._build_providers(_EnabledWithKeySettings(), _FakeRedisClient())
         assert "web_trend_search" in providers
@@ -372,3 +398,27 @@ def test_more_accepted_candidates_than_cap_keeps_only_top_scoring(monkeypatch, _
     created_ids = {c["source_product_id"] for c in _wire_common["created"]}
     # The two highest-popularity (hence highest-scoring) candidates survive the cap.
     assert created_ids == {"cjdropshipping:CJ2", "cjdropshipping:CJ3"}
+
+
+def test_max_new_products_override_wins_over_settings_default(monkeypatch, _wire_common):
+    """
+    scripts/discover_products.py's whole reason to exist: a human-chosen
+    count for one specific run, distinct from the fixed
+    PRODUCT_DISCOVERY_MAX_NEW_PRODUCTS_PER_RUN every Celery-beat-scheduled
+    sweep uses. The settings default here (20) would keep all 3
+    candidates -- the override (1) must still win.
+    """
+    _wire_cj_provider(
+        monkeypatch,
+        candidates=[
+            _candidate(source_product_id="CJ1", title="Product One", estimated_monthly_sales=100),
+            _candidate(source_product_id="CJ2", title="Product Two", estimated_monthly_sales=500),
+            _candidate(source_product_id="CJ3", title="Product Three", estimated_monthly_sales=900),
+        ],
+    )
+
+    result = asyncio.run(tasks_module._discover_trending_products_async(max_new_products=1))
+
+    assert result == {"cjdropshipping": 1}
+    assert len(_wire_common["created"]) == 1
+    assert _wire_common["created"][0]["source_product_id"] == "cjdropshipping:CJ3"

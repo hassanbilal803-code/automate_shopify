@@ -1,7 +1,7 @@
 """
 Tests the ad-copy generation/rewrite-loop orchestration in
 _generate_compliant_ad_copy_async by monkeypatching the repository layer
-and the Claude client -- same "fake the I/O boundary" approach used for
+and the AI client -- same "fake the I/O boundary" approach used for
 the product pipeline and WhatsApp task tests.
 """
 from __future__ import annotations
@@ -10,8 +10,8 @@ import asyncio
 
 import pytest
 
-from app.ai.ad_copy_client import AdCopyRefused, ClaudeAdCopyDraft
-from app.ai.spend_tracker import ClaudeSpendCapExceeded
+from app.ai.ad_copy_client import AdCopyRefused, AdCopyDraft
+from app.ai.spend_tracker import AISpendCapExceeded
 from app.models.ad_copy import AdCopyComplianceStatus
 from app.models.product import Product, ProductStatus
 from app.schemas.enrichment import MarketLocale, ProductCategory
@@ -100,7 +100,7 @@ def test_compliant_on_first_try(monkeypatch, _wire_common):
     _wire_product(monkeypatch, _product())
 
     async def fake_generate(product, *, redis_client, settings):
-        return ClaudeAdCopyDraft(headline="Fast Wireless Charging Pad", body="Charges your phone quickly.")
+        return AdCopyDraft(headline="Fast Wireless Charging Pad", body="Charges your phone quickly.")
 
     monkeypatch.setattr(tasks_module, "generate_ad_copy", fake_generate)
 
@@ -120,7 +120,7 @@ def test_regulated_category_product_propagates_requires_full_review(monkeypatch,
     _wire_product(monkeypatch, _product(category=ProductCategory.HEALTH, requires_full_review=True))
 
     async def fake_generate(product, *, redis_client, settings):
-        return ClaudeAdCopyDraft(headline="Fast Wireless Charging Pad", body="Charges your phone quickly.")
+        return AdCopyDraft(headline="Fast Wireless Charging Pad", body="Charges your phone quickly.")
 
     monkeypatch.setattr(tasks_module, "generate_ad_copy", fake_generate)
 
@@ -134,10 +134,10 @@ def test_non_compliant_then_rewritten_to_compliant(monkeypatch, _wire_common):
     _wire_product(monkeypatch, _product())
 
     async def fake_generate(product, *, redis_client, settings):
-        return ClaudeAdCopyDraft(headline="Guaranteed Results Charger", body="This miracle cure for dead phones.")
+        return AdCopyDraft(headline="Guaranteed Results Charger", body="This miracle cure for dead phones.")
 
     async def fake_rewrite(*, previous_headline, previous_body, violated_keyword, redis_client, settings):
-        return ClaudeAdCopyDraft(headline="Reliable Fast Charger", body="Charges your phone efficiently.")
+        return AdCopyDraft(headline="Reliable Fast Charger", body="Charges your phone efficiently.")
 
     monkeypatch.setattr(tasks_module, "generate_ad_copy", fake_generate)
     monkeypatch.setattr(tasks_module, "rewrite_ad_copy", fake_rewrite)
@@ -153,11 +153,11 @@ def test_exhausts_rewrite_attempts_marks_needs_review(monkeypatch, _wire_common)
     _wire_product(monkeypatch, _product())
 
     async def fake_generate(product, *, redis_client, settings):
-        return ClaudeAdCopyDraft(headline="Guaranteed Results Charger", body="This miracle cure for dead phones.")
+        return AdCopyDraft(headline="Guaranteed Results Charger", body="This miracle cure for dead phones.")
 
     async def fake_rewrite(*, previous_headline, previous_body, violated_keyword, redis_client, settings):
-        # Always still violates -- simulates Claude failing to remove the term.
-        return ClaudeAdCopyDraft(headline="Guaranteed Results Charger V2", body="This miracle cure remains.")
+        # Always still violates -- simulates the AI provider failing to remove the term.
+        return AdCopyDraft(headline="Guaranteed Results Charger V2", body="This miracle cure remains.")
 
     monkeypatch.setattr(tasks_module, "generate_ad_copy", fake_generate)
     monkeypatch.setattr(tasks_module, "rewrite_ad_copy", fake_rewrite)
@@ -186,7 +186,7 @@ def test_spend_cap_raises_transient_with_long_countdown(monkeypatch, _wire_commo
     async def fake_generate_raiser(product, *, redis_client, settings):
         from decimal import Decimal
 
-        raise ClaudeSpendCapExceeded(Decimal("25"), Decimal("25"))
+        raise AISpendCapExceeded(Decimal("25"), Decimal("25"))
 
     monkeypatch.setattr(tasks_module, "generate_ad_copy", fake_generate_raiser)
 

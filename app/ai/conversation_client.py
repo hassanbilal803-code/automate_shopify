@@ -1,16 +1,17 @@
 """
-Module 7 extension (AI conversation responder): Claude-generated replies
-to inbound WhatsApp messages that the deterministic state machine
+Module 7 extension (AI conversation responder): AI-generated replies to
+inbound WhatsApp messages that the deterministic state machine
 (app.services.whatsapp_state_machine) couldn't classify as a clear
 confirm/cancel -- e.g. "when will this arrive?", "is this waterproof?".
 
 Same shape as app/ai/enrichment_client.py and app/ai/ad_copy_client.py:
-structured output via client.messages.parse, spend checked before and
-recorded after every call against the same shared daily cap in
-app/ai/spend_tracker.py (this draws from the same total Claude spend
-limit as enrichment/ad-copy, not a separate per-feature cap).
+structured output via the configured AIProvider (app/integrations/ai/),
+spend checked before and recorded after every call against the same
+shared daily cap in app/ai/spend_tracker.py (this draws from the same
+total AI spend limit as enrichment/ad-copy, not a separate per-feature
+cap).
 
-Deliberately narrow: Claude is given only the product's own FAQs/bullet
+Deliberately narrow: the AI is given only the product's own FAQs/bullet
 points (Module 4's `Product.faqs`/`bullet_points`) and the order's
 current status -- never invited to invent shipping dates, discounts,
 refund/guarantee promises, or policies not explicitly provided. If it
@@ -26,12 +27,12 @@ from __future__ import annotations
 
 import logging
 
-import anthropic
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
 from app.ai.spend_tracker import assert_within_spend_cap, estimate_cost_usd, record_spend
 from app.core.config import Settings
+from app.integrations.ai.base import AIProviderError, get_ai_provider
 
 logger = logging.getLogger("ai.conversation")
 
@@ -52,20 +53,20 @@ class ConversationError(Exception):
 
 
 class ConversationRefused(ConversationError):
-    """Claude's safety classifiers declined the request (stop_reason == 'refusal')."""
+    """The AI provider's safety classifiers declined the request."""
 
     def __init__(self, category: str | None):
         self.category = category
-        super().__init__(f"Claude refused the conversation reply request (category={category})")
+        super().__init__(f"AI provider refused the conversation reply request (category={category})")
 
 
-class ClaudeConversationDraft(BaseModel):
+class ConversationDraft(BaseModel):
     model_config = {"extra": "forbid"}
 
     reply: str = Field(min_length=1, max_length=1000)
     # If false, `reply` is not sent -- app.tasks.conversation_tasks
     # falls back to the existing human-review queue instead. Kept as a
-    # required field (not inferred from reply content) so Claude must
+    # required field (not inferred from reply content) so the AI must
     # make an explicit, auditable confidence call rather than us
     # guessing at it from text alone.
     can_answer_confidently: bool
@@ -94,9 +95,9 @@ async def generate_conversation_reply(
     customer_message: str,
     redis_client: Redis,
     settings: Settings,
-) -> ClaudeConversationDraft:
-    if not settings.anthropic_api_key:
-        raise ConversationError("ANTHROPIC_API_KEY is not configured")
+) -> ConversationDraft:
+    if not settings.gemini_api_key:
+        raise ConversationError("GEMINI_API_KEY is not configured")
 
     await assert_within_spend_cap(redis_client, settings)
 
@@ -108,38 +109,31 @@ async def generate_conversation_reply(
         customer_message=customer_message,
     )
 
-    async with anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key) as client:
-        try:
-            response = await client.messages.parse(
-                model=settings.claude_model,
-                max_tokens=500,
-                thinking={"type": "disabled"},
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_prompt}],
-                output_format=ClaudeConversationDraft,
-            )
-        except anthropic.RateLimitError as exc:
-            raise ConversationError(f"Claude rate limited: {exc}") from exc
-        except anthropic.APIConnectionError as exc:
-            raise ConversationError(f"Claude connection error: {exc}") from exc
-        except anthropic.APIStatusError as exc:
-            raise ConversationError(f"Claude API error ({exc.status_code}): {exc.message}") from exc
+    provider = get_ai_provider(settings)
+    try:
+        result = await provider.generate_structured(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_schema=ConversationDraft,
+            max_tokens=500,
+        )
+    except AIProviderError as exc:
+        raise ConversationError(str(exc)) from exc
 
-    usage = response.usage
-    cost = estimate_cost_usd(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, settings=settings)
+    cost = estimate_cost_usd(input_tokens=result.input_tokens, output_tokens=result.output_tokens, settings=settings)
     await record_spend(redis_client, cost)
 
-    if response.stop_reason == "refusal":
-        category = response.stop_details.category if response.stop_details else None
-        logger.warning("Claude refused conversation reply request category=%s", category)
-        raise ConversationRefused(category)
+    if result.refused:
+        logger.warning("AI provider refused conversation reply request category=%s", result.refusal_reason)
+        raise ConversationRefused(result.refusal_reason)
 
-    return response.parsed_output
+    assert isinstance(result.parsed, ConversationDraft)
+    return result.parsed
 
 
 __all__ = [
     "ConversationError",
     "ConversationRefused",
-    "ClaudeConversationDraft",
+    "ConversationDraft",
     "generate_conversation_reply",
 ]

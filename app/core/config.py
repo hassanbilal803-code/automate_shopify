@@ -56,18 +56,27 @@ class Settings(BaseSettings):
         default=2.0, alias="SHOPIFY_ADMIN_TOKEN_BUCKET_REFILL_PER_SECOND"
     )
 
-    # --- Anthropic ---
-    anthropic_api_key: Optional[str] = Field(default=None, alias="ANTHROPIC_API_KEY")
-    claude_model: str = Field(default="claude-sonnet-5", alias="CLAUDE_MODEL")
-    claude_daily_spend_cap_usd: float = Field(default=25.00, alias="CLAUDE_DAILY_SPEND_CAP_USD")
-    # Per-million-token pricing used only to estimate spend against the cap
-    # above -- deliberately the stable (non-introductory) claude-sonnet-5
-    # rate, not the $2/$10 intro rate active through 2026-08-31, so the cap
-    # doesn't under-count spend once intro pricing expires. Revisit whenever
-    # Anthropic publishes a price change, same cadence as the FX-exposure
-    # operational rule in CLAUDE.md.
-    claude_input_price_per_mtok_usd: float = Field(default=3.00, alias="CLAUDE_INPUT_PRICE_PER_MTOK_USD")
-    claude_output_price_per_mtok_usd: float = Field(default=15.00, alias="CLAUDE_OUTPUT_PRICE_PER_MTOK_USD")
+    # --- AI provider (Day 8, migrated Anthropic Claude -> Google Gemini) ---
+    # Google AI Studio's free-tier API. `AIProvider`
+    # (app/integrations/ai/base.py) is the only thing that reads
+    # `gemini_api_key`/`gemini_model` directly -- every business-logic
+    # caller (enrichment/ad-copy/conversation/discovery) goes through that
+    # abstraction, never this field, so a future provider swap touches
+    # this section only.
+    gemini_api_key: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-3.5-flash", alias="GEMINI_MODEL")
+    # Provider-agnostic daily spend cap + per-million-token pricing used to
+    # estimate spend against it (app/ai/spend_tracker.py) -- one shared
+    # limiter regardless of which AIProvider is configured. Google AI
+    # Studio's free tier is quota- (requests/minute, requests/day), not
+    # dollar-limited, so this cap is a safety ceiling for if/when a paid
+    # Gemini tier is used, not an active constraint on the free tier
+    # itself. Defaults to Gemini Flash's published per-token rate;
+    # revisit whenever Google publishes a price change, same cadence as
+    # the FX-exposure operational rule in CLAUDE.md.
+    ai_daily_spend_cap_usd: float = Field(default=25.00, alias="AI_DAILY_SPEND_CAP_USD")
+    ai_input_price_per_mtok_usd: float = Field(default=0.30, alias="AI_INPUT_PRICE_PER_MTOK_USD")
+    ai_output_price_per_mtok_usd: float = Field(default=2.50, alias="AI_OUTPUT_PRICE_PER_MTOK_USD")
 
     # --- WhatsApp Cloud API (Day 13/14) ---
     whatsapp_phone_number_id: Optional[str] = Field(default=None, alias="WHATSAPP_PHONE_NUMBER_ID")
@@ -86,11 +95,11 @@ class Settings(BaseSettings):
     # without a deploy if the keyword classifier proves too permissive.
     whatsapp_hitl_confidence_threshold: float = Field(default=0.85, alias="WHATSAPP_HITL_CONFIDENCE_THRESHOLD")
     # Module 7 extension (AI conversation responder): explicit opt-in,
-    # default off. Distinct from ANTHROPIC_API_KEY already being
+    # default off. Distinct from GEMINI_API_KEY already being
     # configured for enrichment/ad-copy: those are internal content
-    # generation, this is Claude replying directly to a real customer in
-    # a live conversation -- a bigger behavioral commitment that
-    # shouldn't turn on just because a key happens to be set for
+    # generation, this is the AI provider replying directly to a real
+    # customer in a live conversation -- a bigger behavioral commitment
+    # that shouldn't turn on just because a key happens to be set for
     # something else.
     whatsapp_ai_conversation_enabled: bool = Field(default=False, alias="WHATSAPP_AI_CONVERSATION_ENABLED")
     # Day 14 [HIGH] / P0.4: chat transcripts get a real deletion timer,
@@ -163,7 +172,7 @@ class Settings(BaseSettings):
     # its process_product_created.delay() call, or the process crashing in
     # between) -- `enrichment_attempts == 0` unambiguously means the task
     # was never even attempted once, as distinct from a product legitimately
-    # mid-retry (e.g. waiting out a Claude spend-cap reset, which can take
+    # mid-retry (e.g. waiting out an AI spend-cap reset, which can take
     # up to ~24h) -- see product_repo.list_never_attempted_pending_enrichment.
     # The grace period must stay well short of the sweep interval finding a
     # product that's simply new; 30 minutes comfortably exceeds normal
@@ -295,6 +304,27 @@ class Settings(BaseSettings):
     product_discovery_max_new_products_per_run: int = Field(
         default=20, alias="PRODUCT_DISCOVERY_MAX_NEW_PRODUCTS_PER_RUN"
     )
+    # Real AI-generated professional product photos for discovery-sourced
+    # products, at zero cost -- see app/integrations/image_generation.py's
+    # module docstring for why this is Pollinations.ai, not one of the
+    # existing Gemini account's image models (all require a paid tier,
+    # confirmed live). Defaults ON since it's free and no-key-required,
+    # same "search/generate automatically out of the box" convention as
+    # Google Trends and web-search discovery above.
+    product_image_generation_enabled: bool = Field(default=True, alias="PRODUCT_IMAGE_GENERATION_ENABLED")
+    # Default 3, not 1 -- user's explicit ask for multiple, more
+    # professional/catalog-style photos per product ("make it beautiful
+    # ... nike outfitters"). Originally defaulted to 1 after finding live
+    # that Shopify fetching 3 URLs at once against Pollinations' 1-req/15s
+    # anonymous tier produced 1 real photo + 2 `status: FAILED` media
+    # entries -- `PollinationsImageProvider` now pre-fetches (and thus
+    # generates + Cloudflare-caches) each image itself, sequentially,
+    # before ever handing the URLs to Shopify, so Shopify's own fetch
+    # always hits an already-real, already-cached response regardless of
+    # count. The real cost of a higher count is latency, not reliability:
+    # each additional image adds ~15s (Pollinations' own real anonymous
+    # generation spacing) to this step.
+    product_image_generation_count: int = Field(default=3, alias="PRODUCT_IMAGE_GENERATION_COUNT")
     # First-pass automated rejection thresholds -- see
     # app.services.product_discovery.is_rejected.
     product_discovery_min_supplier_rating: float = Field(
@@ -310,20 +340,15 @@ class Settings(BaseSettings):
     # "always on with no way to turn off") rather than unconditional.
     product_discovery_enable_google_trends: bool = Field(default=True, alias="PRODUCT_DISCOVERY_ENABLE_GOOGLE_TRENDS")
     # Module 1 extension (real internet search for trending products):
-    # has Claude search the open web (via the real web_search server
-    # tool) for currently trending/viral products, then extracts a
-    # structured candidate list. Unlike Google Trends, this is a real
-    # billed Claude API call -- protected by the same shared daily spend
-    # cap every other AI feature draws from (app.ai.spend_tracker), and
-    # only participates when ANTHROPIC_API_KEY is actually configured.
-    # Defaults ON for the same "automatically search the internet"
-    # reason as Google Trends above.
+    # has the configured AI provider search the open web (Gemini's
+    # google_search grounding tool) for currently trending/viral
+    # products, then extracts a structured candidate list. Unlike Google
+    # Trends, this is a real billed AI API call -- protected by the same
+    # shared daily spend cap every other AI feature draws from
+    # (app.ai.spend_tracker), and only participates when GEMINI_API_KEY
+    # is actually configured. Defaults ON for the same "automatically
+    # search the internet" reason as Google Trends above.
     product_discovery_enable_web_search: bool = Field(default=True, alias="PRODUCT_DISCOVERY_ENABLE_WEB_SEARCH")
-    # How many searches Claude may run in one WebTrendSearchProvider.discover()
-    # call -- a cost lever independent of (and in addition to) the shared
-    # daily spend cap, same "explicit, testable ceiling" convention as
-    # every other financial threshold in this app.
-    product_discovery_web_search_max_uses: int = Field(default=5, alias="PRODUCT_DISCOVERY_WEB_SEARCH_MAX_USES")
     # 1688.com (Alibaba Group's domestic Chinese B2B marketplace) prices
     # in CNY, but every existing pricing formula in this app
     # (calculate_international_price/calculate_domestic_price) treats
@@ -373,6 +398,144 @@ class Settings(BaseSettings):
     # prematurely redelivered, but a genuinely orphaned one doesn't sit
     # for an hour either.
     celery_visibility_timeout_seconds: int = Field(default=600, alias="CELERY_VISIBILITY_TIMEOUT_SECONDS")
+
+    # --- 3D Model Generation Engine (Stable Fast 3D) ---
+    # User's explicit ask: after enrichment/enhanced-image generation,
+    # every newly published product automatically gets a real 3D model
+    # (GLB) attached to it in Shopify, no human involvement -- see
+    # app/integrations/three_d_generation.py and
+    # app/tasks/three_d_generation_tasks.py. Defaults ON, same
+    # "automatically...out of the box" convention as
+    # PRODUCT_IMAGE_GENERATION_ENABLED/Google Trends/web-search discovery.
+    three_d_generation_enabled: bool = Field(default=True, alias="THREE_D_GENERATION_ENABLED")
+    # "huggingface" (default) -- Stability AI's own public Hugging Face
+    # Space for SF3D, real GPU inference on Hugging Face's hardware, not
+    # yours. User's explicit ask ("go for 3d model also without gpus").
+    # Needs only a free HUGGINGFACE_API_TOKEN below, no GPU host of your
+    # own. "sf3d" -- the self-hosted services/image-to-3d-api microservice,
+    # for when a real dedicated GPU host exists instead.
+    three_d_provider: str = Field(default="huggingface", alias="THREE_D_PROVIDER")
+    # A free Hugging Face account's personal access token
+    # (huggingface.co/settings/tokens) -- unlocks that account's own
+    # 5-GPU-minutes/day ZeroGPU quota for calling public Spaces via
+    # gradio_client, instead of the tiny, usually-exhausted anonymous
+    # shared pool (2 minutes/day, confirmed live this session: an
+    # unauthenticated call failed in ~3s, before ever reaching the GPU).
+    huggingface_api_token: Optional[str] = Field(default=None, alias="HUGGINGFACE_API_TOKEN")
+    # The real, live, public Space this app calls by default -- confirmed
+    # running (`stage: RUNNING`, real `zero-a10g` hardware) via
+    # huggingface.co/api/spaces/.../runtime this session. Overridable in
+    # case Stability AI ever moves/renames it, or you want to point at a
+    # different community SF3D Space.
+    huggingface_three_d_space_id: str = Field(
+        default="stabilityai/stable-fast-3d", alias="HUGGINGFACE_THREE_D_SPACE_ID"
+    )
+    # Which model on services/image-to-3d-api to call when
+    # THREE_D_PROVIDER=sf3d -- "sf3d" (default), "trellis", or "hunyuan".
+    three_d_model: str = Field(default="sf3d", alias="THREE_D_MODEL")
+    three_d_api_base_url: Optional[str] = Field(default=None, alias="THREE_D_API_BASE_URL")
+    three_d_api_key: Optional[str] = Field(default=None, alias="THREE_D_API_KEY")
+    # "draft" / "standard" / "high" -- maps to SF3D's own texture-size/
+    # remesh-option/vertex-count parameters (see
+    # app/integrations/three_d_generation.py's _QUALITY_PRESETS) --
+    # shared by both providers, since the HF Space exposes the same real
+    # SF3D parameters as services/image-to-3d-api's /generate/sf3d
+    # endpoint. "standard" balances load time against visual quality for
+    # a storefront 3D viewer -- these exact preset values were chosen for
+    # that tradeoff, not verified against a real generation at the time
+    # they were first written (the HuggingFaceSpaceThreeDProvider path
+    # now makes that verification possible without a GPU purchase).
+    three_d_quality_preset: str = Field(default="standard", alias="THREE_D_QUALITY_PRESET")
+
+    # --- Video Generation Engine (LTX-Video) ---
+    # Same shape as the 3D settings above, applied to
+    # app/integrations/video_generation.py /
+    # app/tasks/video_generation_tasks.py: automatically generates and
+    # attaches a short product-showcase video clip to every newly
+    # published product, via the self-hosted
+    # services/video-generation-api microservice. Defaults ON, but does
+    # nothing until VIDEO_API_BASE_URL/VIDEO_API_KEY are actually
+    # configured (get_video_provider returns None otherwise) -- same "no
+    # free public service backs this, you deploy your own GPU host"
+    # reasoning as THREE_D_GENERATION_ENABLED.
+    video_generation_enabled: bool = Field(default=True, alias="VIDEO_GENERATION_ENABLED")
+    # "slideshow" (default) -- a zero-GPU, no-external-service Ken Burns
+    # image slideshow (see app/integrations/video_generation.py's
+    # SlideshowVideoProvider), works out of the box with no further
+    # config. "ltx" -- the self-hosted LTX-Video GPU microservice below,
+    # for when a real GPU host exists. User's explicit ask: default to
+    # the free/no-GPU option for now, switch to "ltx" once a GPU is
+    # bought for production.
+    video_provider: str = Field(default="slideshow", alias="VIDEO_PROVIDER")
+    # SlideshowVideoProvider settings -- ignored when video_provider="ltx".
+    video_slideshow_duration_seconds: float = Field(default=10.0, alias="VIDEO_SLIDESHOW_DURATION_SECONDS")
+    video_slideshow_max_images: int = Field(default=3, alias="VIDEO_SLIDESHOW_MAX_IMAGES")
+    # Real font file path for the text overlay -- live-verified this
+    # session that relying on Pillow's font=None default is version-
+    # fragile (worked under one resolved dependency set, raised under
+    # another). Leave unset to use the built-in candidate-path search
+    # (see _CANDIDATE_FONT_PATHS); set explicitly once you know the real
+    # installed path on your production host (e.g. after `apt-get
+    # install fonts-dejavu-core`).
+    video_slideshow_font_path: Optional[str] = Field(default=None, alias="VIDEO_SLIDESHOW_FONT_PATH")
+    # SelfHostedVideoProvider (LTX-Video) settings -- ignored when
+    # video_provider="slideshow".
+    video_api_base_url: Optional[str] = Field(default=None, alias="VIDEO_API_BASE_URL")
+    video_api_key: Optional[str] = Field(default=None, alias="VIDEO_API_KEY")
+    # "draft" / "standard" / "high" -- maps to LTX-Video's own
+    # width/height/num_frames/fps/num_inference_steps parameters (see
+    # app/integrations/video_generation.py's _QUALITY_PRESETS).
+    # "standard" matches services/video-generation-api's own env-var
+    # defaults exactly.
+    video_quality_preset: str = Field(default="standard", alias="VIDEO_QUALITY_PRESET")
+
+    # --- Real inventory tracking (found missing live this session -- a
+    # user screenshot showed a real published product's variant with
+    # "Inventory not tracked" in the Shopify admin) ---
+    # Turns on Shopify's own inventory tracking for every variant this
+    # app creates (`InventoryItem.tracked = true`) and sets a real
+    # available quantity at a real store location via the modern
+    # `inventorySetQuantities` mutation (confirmed via live schema
+    # introspection this session: `productVariantsBulkUpdate`'s own
+    # `inventoryQuantities` input only works at variant *creation* time,
+    # not update -- "Inventory quantities can only be provided during
+    # create" is a real error returned live when tried on an existing
+    # variant, which is what this app's create_product/publish_product
+    # flow always has by the time price is set).
+    inventory_tracking_enabled: bool = Field(default=True, alias="INVENTORY_TRACKING_ENABLED")
+    # Real supplier stock counts (Product.supplier_stock_quantity) only
+    # exist once the Day 11 inventory sync daemon has synced a product at
+    # least once -- a brand-new product (discovery or fresh webhook) has
+    # no real number yet. This is the honestly-named placeholder used
+    # until then, same "named, env-overridable, not silently invented"
+    # convention as domestic_default_courier_fee_pkr. `inventoryPolicy`
+    # is deliberately always set to CONTINUE (not DENY) alongside this --
+    # since this number isn't a real-time supplier feed, a customer
+    # ordering past it must never be silently blocked from buying.
+    inventory_default_initial_quantity: int = Field(default=100, alias="INVENTORY_DEFAULT_INITIAL_QUANTITY")
+
+    # --- AI-Powered Shopify Category Metafields ---
+    # User's explicit ask: auto-populate Shopify category metafields
+    # (Color, Material, Target gender, ...) -- real supplier data first
+    # (Priority 1, not populated by any real supplier integration yet),
+    # AI inference second (Priority 2, confidence-gated), leave blank
+    # otherwise (Priority 3) -- see app/ai/attribute_inference_client.py
+    # and app/tasks/attribute_inference_tasks.py.
+    metafield_ai_inference_enabled: bool = Field(default=True, alias="METAFIELD_AI_INFERENCE_ENABLED")
+    # User's explicit number: "Only automatically populate Shopify
+    # metafields when confidence is at or above 0.90." Below this, the
+    # inferred value is still recorded (for the dashboard/audit log) but
+    # never written to Shopify -- see metafield_low_confidence_action.
+    metafield_ai_confidence_threshold: float = Field(default=0.90, alias="METAFIELD_AI_CONFIDENCE_THRESHOLD")
+    # User's explicit ask: "Leave the field empty, or send it to the
+    # human review queue (depending on configuration)." "leave_blank"
+    # (default) just records the low-confidence guess for visibility and
+    # writes nothing; "human_review" additionally flags the row for
+    # scripts/review_product_attributes.py. Regulated-category
+    # (Health/Beauty/Electronics) safety-certification claims always
+    # route to human review regardless of this setting or confidence --
+    # see attribute_inference_tasks.py's own docstring.
+    metafield_low_confidence_action: str = Field(default="leave_blank", alias="METAFIELD_LOW_CONFIDENCE_ACTION")
 
     # --- Observability ---
     sentry_dsn: Optional[str] = Field(default=None, alias="SENTRY_DSN")

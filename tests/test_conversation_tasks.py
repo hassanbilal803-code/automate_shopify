@@ -1,6 +1,6 @@
 """
 Tests the Module 7 extension (AI conversation responder) task
-orchestration by monkeypatching the repository layer, the Claude
+orchestration by monkeypatching the repository layer, the AI
 conversation client, the WhatsApp client, and the alerting module --
 same "fake the I/O boundary" approach as test_supplier_order_tasks.py.
 """
@@ -12,8 +12,8 @@ from decimal import Decimal
 
 import pytest
 
-from app.ai.conversation_client import ClaudeConversationDraft, ConversationError, ConversationRefused
-from app.ai.spend_tracker import ClaudeSpendCapExceeded
+from app.ai.conversation_client import ConversationDraft, ConversationError, ConversationRefused
+from app.ai.spend_tracker import AISpendCapExceeded
 from app.integrations.whatsapp_client import WhatsAppClientError
 from app.models.order import Order, OrderStatus
 from app.models.order_line_item import OrderLineItem
@@ -86,11 +86,11 @@ def _product(**overrides) -> Product:
 class _FakeSettings:
     database_url = "postgresql+asyncpg://u:p@localhost/db"
     redis_url = "redis://localhost:6379/0"
-    anthropic_api_key = "test-key"
-    claude_model = "claude-opus-4-8"
-    claude_daily_spend_cap_usd = 25.0
-    claude_input_price_per_mtok_usd = 3.0
-    claude_output_price_per_mtok_usd = 15.0
+    gemini_api_key = "test-key"
+    gemini_model = "gemini-2.5-flash"
+    ai_daily_spend_cap_usd = 25.0
+    ai_input_price_per_mtok_usd = 3.0
+    ai_output_price_per_mtok_usd = 15.0
     whatsapp_ai_conversation_enabled = True
     whatsapp_phone_number_id = "123"
     whatsapp_access_token = "test-token"
@@ -204,12 +204,12 @@ def test_order_or_message_log_not_found_is_a_noop(monkeypatch, _wire_common):
     assert _wire_common["logged"] == []
 
 
-def test_outside_session_window_skips_claude_entirely(monkeypatch, _wire_common):
+def test_outside_session_window_skips_ai_provider_entirely(monkeypatch, _wire_common):
     order = _order(last_customer_message_at=datetime.now(timezone.utc) - timedelta(hours=48))
     _wire_order_and_log(monkeypatch, order, _message_log())
 
     def _boom(**kwargs):
-        raise AssertionError("should not call Claude outside the 24h session window")
+        raise AssertionError("should not call the AI provider outside the 24h session window")
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", _boom)
 
@@ -224,7 +224,7 @@ def test_conversation_error_is_a_noop_not_raised(monkeypatch, _wire_common):
     _wire_product_lookup(monkeypatch, {})
 
     async def fake_generate(**kwargs):
-        raise ConversationError("Claude rate limited")
+        raise ConversationError("AI provider rate limited")
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -254,7 +254,7 @@ def test_spend_cap_exceeded_is_a_noop(monkeypatch, _wire_common):
     _wire_product_lookup(monkeypatch, {})
 
     async def fake_generate(**kwargs):
-        raise ClaudeSpendCapExceeded(Decimal("25"), Decimal("25"))
+        raise AISpendCapExceeded(Decimal("25"), Decimal("25"))
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -269,7 +269,7 @@ def test_low_confidence_leaves_routed_to_human(monkeypatch, _wire_common):
     _wire_product_lookup(monkeypatch, {})
 
     async def fake_generate(**kwargs):
-        return ClaudeConversationDraft(reply="Not sure", can_answer_confidently=False)
+        return ConversationDraft(reply="Not sure", can_answer_confidently=False)
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -285,7 +285,7 @@ def test_compliance_filter_violation_blocks_send_and_alerts(monkeypatch, _wire_c
     _wire_product_lookup(monkeypatch, {})
 
     async def fake_generate(**kwargs):
-        return ClaudeConversationDraft(reply="Sure, I'll issue a full refund.", can_answer_confidently=True)
+        return ConversationDraft(reply="Sure, I'll issue a full refund.", can_answer_confidently=True)
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -311,7 +311,7 @@ def test_successful_reply_sends_logs_and_marks_answered(monkeypatch, _wire_commo
 
     async def fake_generate(**kwargs):
         captured_prompt_kwargs.update(kwargs)
-        return ClaudeConversationDraft(reply="Yes, it's IPX4 rated.", can_answer_confidently=True)
+        return ConversationDraft(reply="Yes, it's IPX4 rated.", can_answer_confidently=True)
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -345,7 +345,7 @@ def test_unresolved_line_item_product_is_excluded_from_context(monkeypatch, _wir
 
     async def fake_generate(**kwargs):
         captured_prompt_kwargs.update(kwargs)
-        return ClaudeConversationDraft(reply="I'm not sure.", can_answer_confidently=False)
+        return ConversationDraft(reply="I'm not sure.", can_answer_confidently=False)
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 
@@ -368,7 +368,7 @@ def test_whatsapp_client_error_propagates_for_celery_retry(monkeypatch, _wire_co
     _wire_product_lookup(monkeypatch, {})
 
     async def fake_generate(**kwargs):
-        return ClaudeConversationDraft(reply="Yes, it ships in 3-5 days.", can_answer_confidently=True)
+        return ConversationDraft(reply="Yes, it ships in 3-5 days.", can_answer_confidently=True)
 
     monkeypatch.setattr(tasks_module, "generate_conversation_reply", fake_generate)
 

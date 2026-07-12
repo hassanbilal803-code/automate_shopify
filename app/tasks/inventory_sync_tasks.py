@@ -184,6 +184,7 @@ async def _sync_single_product_async(product_id: int) -> None:
                             await publisher.update_price(
                                 shopify_product_id=product.shopify_product_id,
                                 listed_price=decision.new_listed_price,
+                                cost=decision.new_raw_cost,
                             )
                         if decision.stock_status_changed:
                             await publisher.set_availability(

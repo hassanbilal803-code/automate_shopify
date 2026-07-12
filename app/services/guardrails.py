@@ -1,14 +1,14 @@
 """
-Financial and operational circuit breakers — Day 8 (Claude spend cap),
-Day 20 (inventory -> ad circuit breaker), Day 21 (ROAS floor / daily ad
-spend cap), Day 24 (RTO penalty ceiling), and the Operational Rules
-(chargeback ceiling, ad account diversification).
+Financial and operational circuit breakers — Day 8 (AI provider spend
+cap), Day 20 (inventory -> ad circuit breaker), Day 21 (ROAS floor /
+daily ad spend cap), Day 24 (RTO penalty ceiling), and the Operational
+Rules (chargeback ceiling, ad account diversification).
 
 All pure functions: given the current numbers, return the decision. The
 callers (a scheduled task polling ad metrics, a webhook reacting to a
 stock-out) own fetching those numbers and acting on the decision — kept
 separate so the actual guardrail thresholds are unit-testable without
-mocking Meta/TikTok/Anthropic clients.
+mocking Meta/TikTok/AI-provider clients.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def should_pause_for_roas(trailing_48h_roas: Decimal, *, floor: Decimal = Decima
 
 def should_halt_for_spend_cap(spend_so_far: Decimal, *, daily_cap: Decimal) -> bool:
     """
-    Shared by the ad daily-spend cap (Day 21) and the Claude daily
+    Shared by the ad daily-spend cap (Day 21) and the AI provider daily
     token/spend cap (Day 8 [CRITICAL]) — same shape of guardrail, same
     "hit the ceiling, stop immediately" semantics.
     """

@@ -1,5 +1,8 @@
 """
-Day 8 [CRITICAL]: hard daily spend cap on Claude calls with automatic halt.
+Day 8 [CRITICAL]: hard daily spend cap on AI provider calls with automatic
+halt. Provider-agnostic by design -- every AIProvider (currently just
+Gemini; see app/integrations/ai/) draws from the same one limiter, so
+switching or adding a backend never means inventing a second cap.
 
 Tracked in Redis as a single INCRBYFLOAT counter keyed by UTC date, so the
 cap is enforced across every worker process without a shared DB write per
@@ -22,17 +25,17 @@ from app.services.guardrails import should_halt_for_spend_cap
 SPEND_KEY_TTL_SECONDS = 36 * 60 * 60
 
 
-class ClaudeSpendCapExceeded(Exception):
-    """Raised instead of calling the Claude API once today's accumulated spend hits the cap."""
+class AISpendCapExceeded(Exception):
+    """Raised instead of calling the AI provider once today's accumulated spend hits the cap."""
 
     def __init__(self, spend_so_far: Decimal, cap: Decimal):
         self.spend_so_far = spend_so_far
         self.cap = cap
-        super().__init__(f"Claude daily spend cap exceeded: ${spend_so_far} >= ${cap}")
+        super().__init__(f"AI daily spend cap exceeded: ${spend_so_far} >= ${cap}")
 
 
 def _today_key() -> str:
-    return f"ai:spend:claude:{datetime.now(timezone.utc).date().isoformat()}"
+    return f"ai:spend:{datetime.now(timezone.utc).date().isoformat()}"
 
 
 async def get_today_spend(redis_client: Redis) -> Decimal:
@@ -41,8 +44,8 @@ async def get_today_spend(redis_client: Redis) -> Decimal:
 
 
 async def assert_within_spend_cap(redis_client: Redis, settings: Settings) -> None:
-    """Call before every Claude API request. Raises ClaudeSpendCapExceeded instead of proceeding."""
-    cap = Decimal(str(settings.claude_daily_spend_cap_usd))
+    """Call before every AI provider request. Raises AISpendCapExceeded instead of proceeding."""
+    cap = Decimal(str(settings.ai_daily_spend_cap_usd))
     spend_so_far = await get_today_spend(redis_client)
     if should_halt_for_spend_cap(spend_so_far, daily_cap=cap):
         # Day 26 [HARDENING]: no DB session available at this call site
@@ -50,21 +53,21 @@ async def assert_within_spend_cap(redis_client: Redis, settings: Settings) -> No
         # any session exists) -- still gets the structured CRITICAL log,
         # just not the durable row. See app/services/alerting.py.
         await record_guardrail_alert(
-            name="claude_daily_spend_cap",
+            name="ai_daily_spend_cap",
             severity=AlertSeverity.CRITICAL,
-            message=f"Claude daily spend cap exceeded: ${spend_so_far} >= ${cap}",
+            message=f"AI daily spend cap exceeded: ${spend_so_far} >= ${cap}",
             spend_so_far=str(spend_so_far),
             cap=str(cap),
         )
-        raise ClaudeSpendCapExceeded(spend_so_far, cap)
+        raise AISpendCapExceeded(spend_so_far, cap)
 
 
 def estimate_cost_usd(
     *, input_tokens: int, output_tokens: int, settings: Settings
 ) -> Decimal:
-    input_cost = Decimal(input_tokens) * Decimal(str(settings.claude_input_price_per_mtok_usd)) / Decimal(1_000_000)
+    input_cost = Decimal(input_tokens) * Decimal(str(settings.ai_input_price_per_mtok_usd)) / Decimal(1_000_000)
     output_cost = (
-        Decimal(output_tokens) * Decimal(str(settings.claude_output_price_per_mtok_usd)) / Decimal(1_000_000)
+        Decimal(output_tokens) * Decimal(str(settings.ai_output_price_per_mtok_usd)) / Decimal(1_000_000)
     )
     return input_cost + output_cost
 

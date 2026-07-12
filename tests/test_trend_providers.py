@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -505,54 +504,42 @@ class _FakeRedis:
         pass
 
 
-class _FakeMessages:
-    def __init__(self, response=None, exc=None):
-        self._response = response
+class _FakeAIProvider:
+    def __init__(self, *, result=None, exc=None):
+        self._result = result
         self._exc = exc
+        self.captured_kwargs: dict = {}
 
-    async def create(self, **kwargs):
+    async def generate_structured(self, **kwargs):
+        self.captured_kwargs.update(kwargs)
         if self._exc is not None:
             raise self._exc
-        return self._response
-
-
-class _FakeAsyncAnthropic:
-    def __init__(self, response=None, exc=None, **kwargs):
-        self.messages = _FakeMessages(response=response, exc=exc)
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc_info):
-        return False
+        return self._result
 
 
 def _settings(**overrides) -> Settings:
     defaults = dict(
         DATABASE_URL="postgresql+asyncpg://u:p@localhost/db",
         REDIS_URL="redis://localhost:6379/0",
-        ANTHROPIC_API_KEY="test-key",
-        CLAUDE_DAILY_SPEND_CAP_USD=25.0,
-        CLAUDE_INPUT_PRICE_PER_MTOK_USD=3.0,
-        CLAUDE_OUTPUT_PRICE_PER_MTOK_USD=15.0,
+        GEMINI_API_KEY="test-key",
+        AI_DAILY_SPEND_CAP_USD=25.0,
+        AI_INPUT_PRICE_PER_MTOK_USD=3.0,
+        AI_OUTPUT_PRICE_PER_MTOK_USD=15.0,
     )
     defaults.update(overrides)
     return Settings(**defaults)
 
 
-def _text_response(json_text: str, *, stop_reason="end_turn", stop_details=None):
-    return SimpleNamespace(
-        content=[SimpleNamespace(type="text", text=json_text)],
-        stop_reason=stop_reason,
-        stop_details=stop_details,
-        usage=SimpleNamespace(input_tokens=500, output_tokens=200),
-    )
+def _result(parsed, *, refused=False, refusal_reason=None):
+    from app.integrations.ai.base import AIGenerationResult
+
+    return AIGenerationResult(parsed=parsed, input_tokens=500, output_tokens=200, refused=refused, refusal_reason=refusal_reason)
 
 
 class TestWebTrendSearchProvider:
     def test_missing_api_key_raises_at_construction(self):
         with pytest.raises(TrendProviderError, match="not configured"):
-            WebTrendSearchProvider(settings=_settings(ANTHROPIC_API_KEY=None), redis_client=_FakeRedis())
+            WebTrendSearchProvider(settings=_settings(GEMINI_API_KEY=None), redis_client=_FakeRedis())
 
     @pytest.mark.asyncio
     async def test_discover_happy_path_parses_candidates(self, monkeypatch):
@@ -570,9 +557,8 @@ class TestWebTrendSearchProvider:
                 }
             ]
         )
-        response = _text_response(result.model_dump_json())
-        fake_client = _FakeAsyncAnthropic(response=response)
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+        fake_provider = _FakeAIProvider(result=_result(result))
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", lambda settings: fake_provider)
 
         provider = WebTrendSearchProvider(settings=_settings(), redis_client=_FakeRedis())
         candidates = await provider.discover(limit=10)
@@ -588,6 +574,11 @@ class TestWebTrendSearchProvider:
         # Stable hash-based id, not self-prefixed with the provider name
         # (the orchestration task adds "web_trend_search:" once).
         assert candidate.source_product_id == hashlib.sha256(b"https://example.com/trending-gadgets").hexdigest()[:16]
+        # The real source URL itself is now kept, not just hashed away --
+        # user's explicit ask ("where is the link of original thing").
+        assert candidate.source_url == "https://example.com/trending-gadgets"
+        # web-search grounding was actually requested
+        assert fake_provider.captured_kwargs["enable_web_search"] is True
 
     @pytest.mark.asyncio
     async def test_no_price_mentioned_defaults_raw_cost_to_zero(self, monkeypatch):
@@ -603,9 +594,8 @@ class TestWebTrendSearchProvider:
                 }
             ]
         )
-        response = _text_response(result.model_dump_json())
-        fake_client = _FakeAsyncAnthropic(response=response)
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+        fake_provider = _FakeAIProvider(result=_result(result))
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", lambda settings: fake_provider)
 
         provider = WebTrendSearchProvider(settings=_settings(), redis_client=_FakeRedis())
         candidates = await provider.discover()
@@ -615,43 +605,49 @@ class TestWebTrendSearchProvider:
 
     @pytest.mark.asyncio
     async def test_refusal_raises(self, monkeypatch):
-        response = _text_response("{}", stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"))
-        fake_client = _FakeAsyncAnthropic(response=response)
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+        fake_provider = _FakeAIProvider(result=_result(None, refused=True, refusal_reason="cyber"))
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", lambda settings: fake_provider)
 
         provider = WebTrendSearchProvider(settings=_settings(), redis_client=_FakeRedis())
         with pytest.raises(TrendProviderError, match="refused"):
             await provider.discover()
 
     @pytest.mark.asyncio
-    async def test_malformed_json_raises(self, monkeypatch):
-        response = _text_response("not valid json")
-        fake_client = _FakeAsyncAnthropic(response=response)
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", lambda **kw: fake_client)
+    async def test_provider_error_wrapped_as_trend_provider_error(self, monkeypatch):
+        """
+        Malformed-JSON/parsing failures are now GeminiProvider's own
+        responsibility (see tests/integrations/test_gemini_provider.py) --
+        at this layer, any AIProviderError the provider raises (malformed
+        output included) must surface as a TrendProviderError.
+        """
+        from app.integrations.ai.base import AIProviderError
+
+        fake_provider = _FakeAIProvider(exc=AIProviderError("gemini: malformed structured output"))
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", lambda settings: fake_provider)
 
         provider = WebTrendSearchProvider(settings=_settings(), redis_client=_FakeRedis())
         with pytest.raises(TrendProviderError, match="malformed"):
             await provider.discover()
 
     @pytest.mark.asyncio
-    async def test_spend_cap_exceeded_short_circuits_before_calling_claude(self, monkeypatch):
-        from app.ai.spend_tracker import ClaudeSpendCapExceeded, record_spend
+    async def test_spend_cap_exceeded_short_circuits_before_calling_provider(self, monkeypatch):
+        from app.ai.spend_tracker import AISpendCapExceeded, record_spend
 
-        def _boom(**kw):
-            raise AssertionError("should not construct an Anthropic client once the spend cap is hit")
+        def _boom(settings):
+            raise AssertionError("should not construct an AI provider once the spend cap is hit")
 
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", _boom)
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", _boom)
 
         redis_client = _FakeRedis()
-        settings = _settings(CLAUDE_DAILY_SPEND_CAP_USD=1.0)
+        settings = _settings(AI_DAILY_SPEND_CAP_USD=1.0)
         await record_spend(redis_client, Decimal("1.0"))
 
         provider = WebTrendSearchProvider(settings=settings, redis_client=redis_client)
-        with pytest.raises(ClaudeSpendCapExceeded):
+        with pytest.raises(AISpendCapExceeded):
             await provider.discover()
 
     @pytest.mark.asyncio
-    async def test_category_kwarg_wins_over_claudes_own_category_hint(self, monkeypatch):
+    async def test_category_kwarg_wins_over_ais_own_category_hint(self, monkeypatch):
         from app.schemas.enrichment import ProductCategory
 
         result = WebProductTrendResult(
@@ -666,30 +662,14 @@ class TestWebTrendSearchProvider:
                 }
             ]
         )
-        captured_kwargs = {}
-
-        class _CapturingMessages:
-            async def create(self, **kwargs):
-                captured_kwargs.update(kwargs)
-                return _text_response(result.model_dump_json())
-
-        class _CapturingClient:
-            def __init__(self, **kw):
-                self.messages = _CapturingMessages()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc_info):
-                return False
-
-        monkeypatch.setattr("app.integrations.trend_providers.anthropic.AsyncAnthropic", lambda **kw: _CapturingClient())
+        fake_provider = _FakeAIProvider(result=_result(result))
+        monkeypatch.setattr("app.integrations.trend_providers.get_ai_provider", lambda settings: fake_provider)
 
         provider = WebTrendSearchProvider(settings=_settings(), redis_client=_FakeRedis())
         candidates = await provider.discover(category=ProductCategory.HOME)
 
         assert candidates[0].category_hint == ProductCategory.HOME
-        assert "home" in captured_kwargs["messages"][0]["content"].lower()
+        assert "home" in fake_provider.captured_kwargs["user_prompt"].lower()
 
 
 class TestSigV4SigningKey:

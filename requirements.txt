@@ -6,11 +6,35 @@ redis==5.2.1
 asyncpg==0.30.0
 sqlalchemy[asyncio]==2.0.36
 celery[redis]==5.4.0
-anthropic==0.116.0
+google-genai==2.11.0
 httpx==0.28.1
 sentry-sdk[fastapi]==2.19.2
 structlog==24.4.0
 pytrends==4.9.2
+
+# Video Generation Engine's zero-GPU default provider (SlideshowVideoProvider,
+# app/integrations/video_generation.py): a Ken-Burns-style image slideshow
+# with text overlay, built with MoviePy -- CPU-only, no CUDA, no separate
+# GPU host needed, unlike the LTX-Video provider. Pinned to the exact
+# versions verified working together this session (real videos rendered
+# and inspected, not just imported) -- moviepy 2.x renamed most of its
+# 1.x API (e.g. resize -> resized, set_duration -> with_duration), so an
+# unpinned/mismatched install here is a real risk, not a formality.
+moviepy==2.1.2
+pillow==10.4.0
+numpy==2.5.1
+imageio==2.37.3
+imageio-ffmpeg==0.6.0
+decorator==5.3.1
+proglog==0.1.12
+
+# 3D Model Generation Engine's zero-GPU default provider
+# (HuggingFaceSpaceThreeDProvider, app/integrations/three_d_generation.py):
+# calls Stability AI's real, public stabilityai/stable-fast-3d Hugging
+# Face Space via gradio_client -- confirmed working live this session
+# (client.view_api() against the real running Space). Runs on Hugging
+# Face's own GPU, not a local/self-hosted one.
+gradio_client==2.5.0
 
 pytest==9.0.3
 pytest-asyncio==1.4.0

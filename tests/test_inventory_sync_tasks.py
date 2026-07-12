@@ -140,10 +140,10 @@ def _wire_shopify_publisher(monkeypatch, *, price_calls=None, availability_calls
         def __init__(self, settings, *, redis_client=None):
             pass
 
-        async def update_price(self, *, shopify_product_id, listed_price):
+        async def update_price(self, *, shopify_product_id, listed_price, cost=None):
             if error is not None:
                 raise error
-            price_calls.append((shopify_product_id, listed_price))
+            price_calls.append((shopify_product_id, listed_price, cost))
 
         async def set_availability(self, *, shopify_product_id, is_available):
             if error is not None:
@@ -264,7 +264,7 @@ def test_price_change_pushed_to_shopify_and_applied(monkeypatch, _wire_common):
     asyncio.run(tasks_module._sync_single_product_async(1))
 
     # (12 * 3.0) + 4.99 = 40.99
-    assert price_calls == [("gid://shopify/Product/123", Decimal("40.99"))]
+    assert price_calls == [("gid://shopify/Product/123", Decimal("40.99"), Decimal("12.00"))]
     assert availability_calls == []
     assert _wire_common["new_listed_price"] == Decimal("40.99")
     assert _wire_common["stock_quantity"] == 40
@@ -387,7 +387,7 @@ def test_plausible_cost_change_proceeds_normally(monkeypatch, _wire_common, capl
     with caplog.at_level(logging.CRITICAL, logger="guardrails.alerting"):
         asyncio.run(tasks_module._sync_single_product_async(1))
 
-    assert price_calls == [("gid://shopify/Product/123", Decimal("40.99"))]
+    assert price_calls == [("gid://shopify/Product/123", Decimal("40.99"), Decimal("12.00"))]
     alert_records = [r for r in caplog.records if r.name == "guardrails.alerting"]
     assert not [r for r in alert_records if "supplier_cost_change_implausible" in r.message]
 

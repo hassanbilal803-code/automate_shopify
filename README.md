@@ -44,8 +44,9 @@ app/
   schemas/       Pydantic contracts (e.g. AI enrichment output)
   services/      pure business logic — pricing, fraud/dedup, guardrails, quality filters
   repositories/  DB access for the pipeline (product/order/blacklist), the only layer that touches SQLAlchemy sessions
-  ai/            Claude SDK client + spend-cap tracking
-  integrations/  outbound third-party API clients (Shopify Admin GraphQL)
+  ai/            business-logic AI features (enrichment, ad copy, conversation replies) + spend-cap tracking
+  integrations/  outbound third-party API clients (Shopify Admin GraphQL); integrations/ai/ holds the
+                 provider-agnostic AI abstraction (currently Google Gemini; see app/integrations/ai/base.py)
   tasks/         Celery task orchestration (webhook -> enrich -> price -> publish)
   webhooks/      inbound HTTP routes (Shopify, WhatsApp) + payload-mapping helpers
 tests/           mirrors app/, one test module per source module

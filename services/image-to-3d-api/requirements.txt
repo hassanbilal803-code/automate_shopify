@@ -1,0 +1,56 @@
+# Cleanly pip-installable dependencies only. TRELLIS and Hunyuan3D-2.1
+# themselves, plus their exotic CUDA-compiled dependencies (flash-attn,
+# spconv, kaolin, nvdiffrast), are deliberately NOT listed here -- they
+# need to be installed against the exact CUDA/torch build in the
+# Dockerfile, not resolved generically by pip from this file. See the
+# Dockerfile for those, with the reasoning for each.
+
+fastapi==0.139.0
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+
+# Pinned to match the CUDA 12.4 devel base image in the Dockerfile --
+# mismatched torch/CUDA build is the single most common cause of
+# "works on my machine" failures for both TRELLIS and Hunyuan3D-2.1.
+torch==2.4.0
+torchvision==0.19.0
+
+pillow==11.0.0
+numpy==1.26.4
+trimesh==4.5.3
+rembg[gpu]==2.0.59
+onnxruntime-gpu==1.20.1
+
+# TRELLIS's own real dependency set (from its published requirements),
+# beyond torch/numpy/pillow above.
+einops==0.8.0
+opencv-python-headless==4.10.0.84
+scipy==1.14.1
+easydict==1.13
+tqdm==4.67.0
+plyfile==1.1
+xatlas==0.0.9
+pyvista==0.44.1
+pymeshfix==0.17.0
+igraph==0.11.6
+tensorboard==2.18.0
+pandas==2.2.3
+transformers==4.46.3
+diffusers==0.31.0
+huggingface_hub==0.26.2
+utils3d @ git+https://github.com/EasternJournalist/utils3d.git
+
+# Hunyuan3D-2.1's own real dependency set, beyond what's already above.
+omegaconf==2.3.0
+pymcubes==0.1.6
+pybind11==2.13.6
+
+# SF3D's own real dependency set, beyond what's already above (torch/
+# torchvision/pillow/numpy/trimesh/einops/opencv/omegaconf are already
+# covered by the pins above). texture_baker/uv_unwrapper themselves are
+# built from source in the Dockerfile (they're subdirectories of the
+# stable-fast-3d repo, not standalone PyPI packages).
+jaxtyping==0.2.34
+gpytoolbox==0.3.3
+open_clip_torch==2.29.0

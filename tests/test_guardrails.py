@@ -37,8 +37,8 @@ class TestSpendCap:
     def test_over_cap_halts(self):
         assert should_halt_for_spend_cap(Decimal("150"), daily_cap=Decimal("100")) is True
 
-    def test_claude_spend_cap_same_semantics(self):
-        # Day 8: same guardrail shape reused for the Claude daily cap
+    def test_ai_spend_cap_same_semantics(self):
+        # Day 8: same guardrail shape reused for the AI provider daily cap
         assert should_halt_for_spend_cap(Decimal("25.00"), daily_cap=Decimal("25.00")) is True
         assert should_halt_for_spend_cap(Decimal("24.99"), daily_cap=Decimal("25.00")) is False
 

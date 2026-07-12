@@ -40,7 +40,9 @@ back in.
 - Backend: Python 3.12+, FastAPI, async throughout
 - Data: PostgreSQL (primary), Redis (cache, idempotency, rate-limit buckets)
 - Background work: Celery
-- AI: Anthropic Claude SDK, Pydantic for strict schema validation on all
+- AI: Google Gemini SDK (Google AI Studio; migrated from Anthropic Claude
+  -- see STATUS.md), behind a provider-agnostic abstraction
+  (app/integrations/ai/), Pydantic for strict schema validation on all
   structured outputs
 - Commerce: Shopify Admin GraphQL API (private app), Shopify Markets
 - Sourcing: AutoDS (global), Markaz + HHC (Pakistan local)
